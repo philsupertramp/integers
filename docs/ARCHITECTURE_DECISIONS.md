@@ -1,12 +1,11 @@
 # Architectural decision register
 
-**Last updated:** 2026-10-24  
 **Authority:** Project maintainer; see [issue #10](https://github.com/philsupertramp/integers/issues/10).  
-**Status:** ADR-001 through ADR-004 approved by the maintainer as high-level direction and prospective numerical regression criteria. Correctness, implementation integration, independent test integrity, and explicit PR merge approval are **still required**; recommendations for other ADRs are not approvals.
+**Status:** ADR-001 through ADR-004 record the approved direction and numerical criteria. See [ADR-001 closeout](#closeout) for the evidence and merge process. ADR-005 and ADR-006 are pending.
 
 | ID | Decision | Status | Source |
 | --- | --- | --- | --- |
-| ADR-001 | Use PR #9 `big-refactor` as the **candidate** numerical foundation, subject to correctness and build gates; don't merge it now | **Approved, conditional** | [#10](https://github.com/philsupertramp/integers/issues/10) |
+| ADR-001 | Use PR #9 `big-refactor` as the numerical foundation, subject to correctness, build and review gates | **Approved, conditional** | [#10](https://github.com/philsupertramp/integers/issues/10) |
 | ADR-002 | Integer arithmetic for forward, backward, and optimizer/weight update computations; floats allowed in preparation/reference/support work | **Approved** | [#10](https://github.com/philsupertramp/integers/issues/10) |
 | ADR-003 | x86_64 correctness first, then Raspberry Pi 5 (8 GB) AArch64 optimization; defer MCU and GPU training | **Approved** | [#10](https://github.com/philsupertramp/integers/issues/10) |
 | ADR-004 | Numerical correctness and prospective dense-MNIST regression criteria: integer mean/worst ≥94.0%, ≤2.0 pp mean gap to FP32; time/RSS report-only | **Approved 2026-10-24** — explicitly *not* a pre-registered 2026 test claim or PR #9 merge authorization | [ADR-004](ADR_004.md), [#15](https://github.com/philsupertramp/integers/issues/15) |
@@ -19,7 +18,7 @@
 
 ## ADR-001 — Candidate numerical foundation
 
-**Decision:** Build the *evaluation and gated integration plan* around [open PR #9](https://github.com/philsupertramp/integers/pull/9), not a fresh numerical-core redesign or unconditional continuation of the old `Scalar`/`Numeric` API. PR #9 is a **candidate**, not accepted implementation.
+**Decision:** Build the evaluation and gated integration plan around [PR #9](https://github.com/philsupertramp/integers/pull/9). It replaces the old `Scalar`/`Numeric` API with the experimental Dyadic API.
 
 **Rationale:** It contains meaningful layer, dyadic arithmetic, and benchmark work to salvage, but source inspection identified important correctness and integration risks. Choosing the candidate avoids duplicating implementation work while allowing revision or rejection if it fails validation.
 
@@ -29,7 +28,9 @@
 3. [#14](https://github.com/philsupertramp/integers/issues/14): validate retained layer forward/backward computations and gradients; test explicit STE behavior separately.
 4. Review actual resulting diff and receive a **separate explicit maintainer merge approval**. Approval of this ADR is **not** that approval.
 
-**Consequences:** Agents can plan experiments and propose isolated correctness/build fixes around `big-refactor` after this record is written, but may not merge PR #9 or impose its present API as stable. If the gates reveal untenable flaws, bring an alternative foundation to the maintainer rather than choosing it unilaterally.
+### Closeout
+
+The scoped arithmetic, build and layer-oracle issues (#12, #13 and #14) are closed. [#26](https://github.com/philsupertramp/integers/issues/26) established the fail-closed integer boundary. After final review and maintainer approval, landing PR #9 makes Dyadic the experimental default on `master`. Stable API and storage commitments, new integer-native operators and broader performance work remain separate decisions.
 
 ## ADR-002 — Integer training arithmetic boundary
 
@@ -86,11 +87,10 @@ prediction/parameter parity is no longer required across this
 training optimization. The integer arithmetic and gradient
 formula contracts in ADR-002 remain unchanged.
 
-**Activation gate:** Merge PR #57 only after independent arithmetic
-oracles, held-out multi-seed non-inferiority, and actual Pi
-ABBA/BAAB speed validation. A hosted ARM64 microbenchmark is
-not physical Pi evidence. The previously merged conservative
-implementation remains the immutable control image until then.
+**Acceptance:** [#56](https://github.com/philsupertramp/integers/issues/56)
+records the physical Pi 5 ABBA/BAAB speed and quality pass for PR #57
+against the immutable conservative control image. The result applies
+to the pinned dense MNIST workload.
 
 **Scope:** Operational behavior within the existing
 `big-refactor` candidate, **not** approval of a stable public

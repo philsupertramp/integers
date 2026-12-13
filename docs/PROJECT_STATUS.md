@@ -1,6 +1,12 @@
-# Project status — candidate branch
+# Project status — Dyadic baseline
 
-**Historical detail below reflects the 2026-10-23 snapshot** and is retained for provenance; the status has advanced since then. Current numerical summary (2026-11-06): [deep CNN research consolidation](DEEP_CNN_NUMERICAL_RESEARCH.md). [#15](https://github.com/philsupertramp/integers/issues/15) and [#35](https://github.com/philsupertramp/integers/issues/35) are closed: reproducible integer-only dense and shallow CNN learning has been demonstrated. [#38](https://github.com/philsupertramp/integers/issues/38) and [#37](https://github.com/philsupertramp/integers/issues/37) document why deeper plain CNN training remains unreliable and how precision-only interventions failed. Physical Pi 5 profiling **has** been performed under [#18](https://github.com/philsupertramp/integers/issues/18) and [#47](https://github.com/philsupertramp/integers/issues/47); accepted end-to-end acceleration is not yet demonstrated. All research PRs #58–#64 and foundation PR #9 remain unmerged.
+[PR #9](https://github.com/philsupertramp/integers/pull/9) brings the Dyadic baseline to `master`; [#10](https://github.com/philsupertramp/integers/issues/10) and the [decision register](ARCHITECTURE_DECISIONS.md) document the acceptance gates. The scoped correctness and integration issues (#12–#14, #20 and #26) are closed.
+
+- [#15](https://github.com/philsupertramp/integers/issues/15) and [#35](https://github.com/philsupertramp/integers/issues/35) established reproducible dense and shallow CNN MNIST results. The [deep CNN consolidation](DEEP_CNN_NUMERICAL_RESEARCH.md) documents unresolved depth-related failures; the research implementations in PRs #58–#64 were closed without merging.
+- The [physical Pi 5 acceptance test for #56](https://github.com/philsupertramp/integers/issues/56) measured 15.61% lower integer training time on the pinned dense MNIST workload, compared with the prior integer implementation. The broader Pi 5 study ([#18](https://github.com/philsupertramp/integers/issues/18)) remains open.
+- Integer-native [Softmax](https://github.com/philsupertramp/integers/issues/30) and [BatchNorm](https://github.com/philsupertramp/integers/issues/31) remain follow-up work. Their experimental floating-point implementations are excluded from the default integer backend.
+
+## Historical candidate snapshot
 
 **Updated:** 2026-10-23. This tracks the selected `big-refactor` **candidate**, not the legacy `master` API. Architectural authority remains with [issue #10](https://github.com/philsupertramp/integers/issues/10) and the [decision register](ARCHITECTURE_DECISIONS.md).
 

@@ -1,10 +1,10 @@
 # Contributing to integers
 
-This is an experimental Rust research project, not yet a stable training library. Start with [AGENTS.md](AGENTS.md) and the [project audit](docs/PROJECT_STATUS.md). The selected candidate is `big-refactor`; `master` remains legacy. Its API is experimental. PR #9 must not be merged without separate maintainer approval.
+This is an experimental Rust research project. Start with [AGENTS.md](AGENTS.md) and [project status](docs/PROJECT_STATUS.md). The Dyadic API introduced by [PR #9](https://github.com/philsupertramp/integers/pull/9) is experimental.
 
 ## Workflow
 1. Pick a GitHub issue and confirm dependencies / architectural gates are resolved.
-2. For candidate issues, branch from the current `big-refactor` HEAD and target `big-refactor` with a draft PR; do not push implementation changes to `master`.
+2. After [PR #9](https://github.com/philsupertramp/integers/pull/9) lands, branch from current `master` and target `master` with a focused PR. Work needed to land PR #9 starts from, and targets, `big-refactor` with a draft PR. Never push changes directly to `master`.
 3. Add a regression test reproducing a failure or specify a deterministic acceptance test for new behavior.
 4. Keep implementation PRs focused. State whether arithmetic is exact, stochastic, saturating, or intentionally approximate.
 5. Report verification results and limitations in the PR; await review to merge.
@@ -32,7 +32,7 @@ Formatting and lint diagnostics:
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 ```
-The issue #20 hygiene workflow on `issue-20-rust-hygiene` runs rustfmt, the locked full suite, all-target compilation, and strict library Clippy. Strict all-target Clippy and rustfmt are blocking checks, enabled after a successful GitHub Actions run on the hygiene branch. Other regression, example-runtime, and feature-smoke workflows remain independent. A failing pre-existing check should be noted, not concealed.
+The dyadic correctness workflow runs rustfmt, the locked full suite, all-target compilation and strict all-target Clippy on `master` and `big-refactor`. The separate example-runtime and feature-smoke workflows also run on pushes and pull requests to both branches. Report any pre-existing check failures in the PR.
 
 **Toolchain policy:** Rust edition 2024; current development and validation use stable Rust 1.95.0 on x86_64 Linux. An MSRV has not been adopted or tested; do not claim compatibility with an earlier compiler. Hardware priorities are x86_64 correctness and Raspberry Pi 5 AArch64 after parity tests. All default checks are dataset-free; dataset-dependent full MNIST/CIFAR runs are excluded from local fast gates.
 
@@ -40,4 +40,4 @@ The issue #20 hygiene workflow on `issue-20-rust-hygiene` runs rustfmt, the lock
 Record Rust compiler version, git commit, target hardware, seed, dataset identity and split, hyperparameters, iterations, accuracy on a complete held-out test set, runtime, memory, and methodology. Distinguish arithmetic correctness from model convergence and runtime performance. When comparing to FP32, specify whether kernels and implementation quality are comparable. Don't commit licensed datasets without confirming redistribution rights.
 
 ## Decisions
-Agents can decide code-level mechanics. The maintainer approves direction-setting tradeoffs documented in [docs/ARCHITECTURE_DECISIONS.md](docs/ARCHITECTURE_DECISIONS.md) before major rewrites. ADR-001 conditionally selects the candidate; ADR-002 requires integer-only runtime forward/backward/updates, with floats allowed in preparation, initialization, independent oracles, diagnostics and reports. BatchNorm1D/2D and Softmax have previously documented runtime FP paths and remain noncompliant: use the explicit experimental mode for them, not the default fail-closed integer backend ([#26](https://github.com/philsupertramp/integers/issues/26)). ADR-003 prioritizes x86_64 correctness then Raspberry Pi 5 AArch64. PR #9 remains unmerged.
+Agents can decide code-level mechanics. The maintainer approves direction-setting tradeoffs documented in [docs/ARCHITECTURE_DECISIONS.md](docs/ARCHITECTURE_DECISIONS.md) before major rewrites. ADR-002 requires integer-only runtime forward/backward/updates, with floats allowed in preparation, initialization, independent oracles, diagnostics and reports. BatchNorm1D/2D and Softmax have documented runtime FP paths and require the explicit experimental mode ([#26](https://github.com/philsupertramp/integers/issues/26)). ADR-003 prioritizes x86_64 correctness then Raspberry Pi 5 AArch64.
