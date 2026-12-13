@@ -1,10 +1,10 @@
-name: Candidate feature compatibility
+name: Feature compatibility
 
 on:
   pull_request:
-    branches: [big-refactor]
+    branches: [master, big-refactor]
   push:
-    branches: [big-refactor]
+    branches: [master, big-refactor]
 
 permissions:
   contents: read

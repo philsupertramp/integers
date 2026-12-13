@@ -126,10 +126,10 @@ impl Linear {
         with_rng_state(|rng| {
             for j in 0..self.out_features {
                 let mut acc = self.biases.data[j];
-                for i in 0..self.in_features {
+                for (i, &value) in input.data.iter().enumerate() {
                     acc = add(
                         acc,
-                        mul_with_rng(self.w(j, i), input.data[i], self.quant_shift, rng),
+                        mul_with_rng(self.w(j, i), value, self.quant_shift, rng),
                     );
                 }
                 let (y, was_clipped) = requantize(acc, acc.s, self.q_min, self.q_max);
@@ -256,11 +256,11 @@ impl Linear {
                     )
                 };
                 let gj = Dyadic::new(gr.v.clamp(-self.grad_clip, self.grad_clip), gr.s);
-                for i in 0..self.in_features {
+                for (i, &value) in input.data.iter().enumerate() {
                     let idx = self.flat(j, i);
                     self.grad_w.data[idx] = add_backward_accumulator(
                         self.grad_w.data[idx],
-                        mul_with_rng(gj, input.data[i], self.quant_shift, rng),
+                        mul_with_rng(gj, value, self.quant_shift, rng),
                     );
                     // The discarded product's RNG draw is omitted by default.
                     // Only the test oracle preserves the old RNG sequence.
@@ -712,8 +712,8 @@ mod forward_scoped_rng_tests {
         let mut clipped = Vec::with_capacity(layer.out_features);
         for j in 0..layer.out_features {
             let mut acc = layer.biases.data[j];
-            for i in 0..layer.in_features {
-                acc = add(acc, mul(layer.w(j, i), input.data[i], layer.quant_shift));
+            for (i, &value) in input.data.iter().enumerate() {
+                acc = add(acc, mul(layer.w(j, i), value, layer.quant_shift));
             }
             let (y, was_clipped) = requantize(acc, acc.s, layer.q_min, layer.q_max);
             out.push(y);
@@ -1100,11 +1100,11 @@ mod discarded_input_gradient_tests {
                         )
                     };
                     let gj = Dyadic::new(gr.v.clamp(-layer.grad_clip, layer.grad_clip), gr.s);
-                    for i in 0..layer.in_features {
+                    for (i, &value) in input.data[..layer.in_features].iter().enumerate() {
                         let idx = layer.flat(j, i);
                         layer.grad_w.data[idx] = add_backward_accumulator(
                             layer.grad_w.data[idx],
-                            mul_with_rng(gj, input.data[i], layer.quant_shift, rng),
+                            mul_with_rng(gj, value, layer.quant_shift, rng),
                         );
                         // Only the unused input-gradient multiply is removed.
                         // RNG divergence is expected and is NOT a correctness

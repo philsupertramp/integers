@@ -3,8 +3,8 @@
 Read this file, [CONTRIBUTING.md](CONTRIBUTING.md), [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md), and [docs/ARCHITECTURE_DECISIONS.md](docs/ARCHITECTURE_DECISIONS.md) before changing implementation code.
 
 ## Repository reality
-- `master` is legacy `Scalar`/`Numeric`; `big-refactor` is the **approved candidate only** ([#10](https://github.com/philsupertramp/integers/issues/10)), NOT a merge approval for [PR #9](https://github.com/philsupertramp/integers/pull/9).
-- Base candidate issue branches on the **current `big-refactor` HEAD** and target `big-refactor` with draft PRs. Do not cherry-pick legacy code from PR #22 or repeat fixes in [merged PR #24](https://github.com/philsupertramp/integers/pull/24).
+- [PR #9](https://github.com/philsupertramp/integers/pull/9) replaces the legacy `Scalar`/`Numeric` implementation with the experimental Dyadic baseline. Its merge requires review and explicit maintainer approval under [ADR-001](docs/ARCHITECTURE_DECISIONS.md).
+- Until PR #9 lands, base integration work on the **current `big-refactor` HEAD** and target `big-refactor` with draft PRs. Once it lands, base new work on `master` and target `master` with focused PRs. Retarget existing work deliberately. Do not cherry-pick legacy code from PR #22 or repeat fixes in [merged PR #24](https://github.com/philsupertramp/integers/pull/24).
 - PR #24's commit `3e7892e` repaired initial arithmetic and compilation issues, with 28 library tests, 8 independent regressions, 5 doctests and an all-target check passing in [run 39847262737](https://github.com/philsupertramp/integers/actions/runs/39847262737). This does not prove full correctness or verify subsequent commits.
 - The project targets research and reproducibility first; performance claims must be benchmarked.
 
@@ -15,7 +15,7 @@ Never push to `master` or merge PR #9 autonomously; use focused feature branches
 ## Numerical invariants
 - If using `Dyadic { v, s }`, the represented real value is `v * 2^(-s)`. Cross-scale conversions must preserve this value up to explicitly bounded quantization error; increasing `s` means **finer** precision.
 - Put a deterministic test before each arithmetic/gradient fix. Cover mixed scales, negative values, clipping, extreme shifts, saturation/overflow, RNG seeds, and empty/mismatched tensors.
-- **ADR-002 is decided:** All actual integer-backend forward, backward, and optimizer/parameter-update computations must be integer-only. Floats are permitted for preprocessing, initialization before training, reference oracles, tests, reporting and diagnostics, not for hidden runtime training math. Current BatchNorm1D/2D use `f64` in runtime forward/backward and **must not be claimed compliant** until [#26](https://github.com/philsupertramp/integers/issues/26) reworks or excludes them.
+- **ADR-002 is decided:** All actual integer-backend forward, backward, and optimizer/parameter-update computations must be integer-only. Floats are permitted for preprocessing, initialization before training, reference oracles, tests, reporting and diagnostics. The default integer backend rejects the experimental floating-point BatchNorm and Softmax layers ([#26](https://github.com/philsupertramp/integers/issues/26)).
 - Validation requires small analytic examples, differential oracles, and independent held-out evaluation; don't infer correctness from training accuracy alone.
 - Do not silently change quantization semantics to make tests pass.
 

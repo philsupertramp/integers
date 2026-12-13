@@ -2,15 +2,23 @@
 
 Experimental Rust library researching neural-network training with **integer-stored dyadic rationals**, rather than only quantized inference.
 
-**Candidate branch:** `big-refactor` (described here) is conditionally selected under [ADR-001](docs/ARCHITECTURE_DECISIONS.md). The default `master` still uses legacy `Scalar`/`Numeric` APIs; those types, `RNNCell` and old `src/lib/nn/` paths **do not describe this candidate**. [PR #9](https://github.com/philsupertramp/integers/pull/9) is still open and **not approved for merge**.
+**Dyadic baseline:** [PR #9](https://github.com/philsupertramp/integers/pull/9) brings this experimental implementation to `master` under [ADR-001](docs/ARCHITECTURE_DECISIONS.md). It replaces the legacy `Scalar`/`Numeric` API and is a breaking change. The API remains experimental.
+
+### Migrating from the legacy API
+
+- Replace generic `Tensor<S>` with `Tensor` storing `Dyadic` values. Pass `TensorView` via `tensor.view()` to layer and model calls.
+- Use the non-generic `nn::Module`, `nn::Sequential` and concrete layers. The legacy `RNNCell` and `nn::optim` APIs were removed; `Sequential::update` updates layer parameters.
+- Import the non-generic `DatasetBuilder` from `integers::data::dataset_loaders`. Enable `parquet-support` explicitly for Parquet inputs.
+
+The [one-step example](#one-training-step) shows the new training calls. For legacy code, the last pre-refactor `master` commit is [`d15c462`](https://github.com/philsupertramp/integers/tree/d15c46240cb68ac122a45637fbc9418135cf76eb).
 
 ## Dyadic arithmetic
 
 `Dyadic { v: i32, s: u32 }` represents `v × 2^(-s)`. For example `Dyadic::new(3, 2)` decodes to 0.75, equivalent to `Dyadic::new(6, 3)`. Larger `s` gives **finer** precision. The `dyadic` module provides `add`, `sub`, `mul`, `div`, `align`, `requantize`, clipping, stochastic rounding and STE helpers; lossy conversions may round or saturate. `Tensor` stores row-major `Vec<Dyadic>` and shape metadata; `view()` borrows a `TensorView`. `to_f64()` is for references/inspection.
 
-## Public API: one training step
+## One training step
 
-The candidate uses `nn::Module`, `Sequential` and concrete layers; `Linear::new(in, out, weight_shift, quant_shift, output_bits)`. This code demonstrates a **single step**, not verified convergence:
+`Linear::new` takes `(in, out, weight_shift, quant_shift, output_bits)`. This code demonstrates a **single step**:
 
 ```rust
 use integers::{Dyadic, Tensor, mse_grad};
@@ -34,7 +42,7 @@ model.backward(&g.view());
 model.update(6); // integer shift for learning rate
 ```
 
-For mini-batches use `forward_batch` / `backward_batch`. The default `Sequential::backward_batch` is for parameter training and does **not** return model-input gradients. To compute those gradients explicitly, use `backward_batch_with_input_grad`; the timed variants follow the same convention (`backward_batch_timed` / `backward_batch_timed_with_input_grad`). Per-sample `backward` still returns full gradients. `set_training(bool)` toggles supported stochastic/batch-dependent layers. Other candidate components are `ReLU`, `Softmax`, `Conv2D`, `MaxPool2D`, `Flatten`, `Dropout`, `BatchNorm1D` and `BatchNorm2D`; not all have verified gradients or integer-only implementations.
+For mini-batches use `forward_batch` / `backward_batch`. The default `Sequential::backward_batch` is for parameter training and does **not** return model-input gradients. To compute those gradients explicitly, use `backward_batch_with_input_grad`; the timed variants follow the same convention (`backward_batch_timed` / `backward_batch_timed_with_input_grad`). Per-sample `backward` still returns full gradients. `set_training(bool)` toggles supported stochastic/batch-dependent layers.
 
 ## Repository layout and examples
 
@@ -47,7 +55,7 @@ For mini-batches use `forward_batch` / `backward_batch`. The default `Sequential
 | `tests/` | Independent dyadic regressions and public API smoke test |
 | `examples/xor.rs`, `examples/iris.rs` | XOR (built-in inputs) and Iris tabular experiment |
 | `examples/mnist/main.rs`, `examples/cifar/main.rs` | Dataset-dependent convolutional experiments |
-| `benches/` | Candidate benchmark experiments |
+| `benches/` | Benchmark experiments |
 
 The dataset loader is **non-generic**, exported as `integers::data::dataset_loaders::{DatasetBuilder, QuantizationMethod, FileFormat}`. For an existing TSV:
 
@@ -104,6 +112,6 @@ cargo run --release --example cifar --features parquet-support,image-decode
 
 **Integer-only training** ([ADR-002](docs/ARCHITECTURE_DECISIONS.md)): `Sequential::new()` enforces a fail-closed integer-only layer allowlist during forward, backward and parameter updates. `Linear`, `Conv2D`, `ReLU`, `MaxPool2D`, `Flatten` and `Dropout` explicitly declare compliant runtime arithmetic. Initialization/preprocessing, diagnostic output and FP reference tests may use floats. The known floating-point runtime paths in `Softmax` and `BatchNorm1D/2D` are excluded by default; opt in with `Sequential::new_experimental_float()` **only for historical float experiments**, not integer-only training. Custom modules require explicit source review/declaration. See [the audited boundary](docs/INTEGER_TRAINING_BOUNDARY.md) and [#26](https://github.com/philsupertramp/integers/issues/26). This is not a complete mathematical correctness or binary-level absence-of-FP proof.
 
-PR #24 fixed major scale and integration regressions; additional numerical checks are tracked under [#12](https://github.com/philsupertramp/integers/issues/12) and layer/gradient oracle work under [#14](https://github.com/philsupertramp/integers/issues/14). Example execution is covered by [#13](https://github.com/philsupertramp/integers/issues/13); reproducible, independently held-out model comparison remains [#15](https://github.com/philsupertramp/integers/issues/15). The default MNIST CNN demo samples only 256 training and 20 evaluation images per epoch; this is **not** a full held-out benchmark. No verified deployment/benchmark evidence on Raspberry Pi 5 AArch64 yet.
+Independent tests cover [dyadic arithmetic](docs/DYADIC_NUMERICS.md) and [layer and gradient behavior](docs/LAYER_VERIFICATION.md). Separate experiments document [held-out dense MNIST](docs/HELD_OUT_EXPERIMENTS.md) and [shallow CNN](docs/MNIST_CNN_EXPERIMENT.md) results. [Deep CNN research](docs/DEEP_CNN_NUMERICAL_RESEARCH.md) records unresolved depth-related failures. The [physical Pi 5 comparison](https://github.com/philsupertramp/integers/issues/56) measured a scoped improvement between two integer implementations on a pinned dense-MNIST workload. The broader Pi 5 study remains open under [#18](https://github.com/philsupertramp/integers/issues/18).
 
-Follow [AGENTS.md](AGENTS.md), [CONTRIBUTING.md](CONTRIBUTING.md) and [project status](docs/PROJECT_STATUS.md) for scoped contributions; do not merge PR #9 into `master` without separate maintainer approval.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow and [project status](docs/PROJECT_STATUS.md) for validated scope and follow-up work.

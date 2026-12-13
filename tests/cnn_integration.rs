@@ -22,12 +22,8 @@ fn independent_two_channel_cnn_oracle_through_dense_backward_and_update() {
     // Flatten, Linear(2->1). Channel first, first-index pool ties.
     let mut conv = Conv2D::new(2, 2, 2, 2, 3, 3, 0, 0, 31);
     conv.kernels.data.fill(d(0));
-    for p in 0..4 {
-        conv.kernels.data[p] = d(1);
-    }
-    for p in 12..16 {
-        conv.kernels.data[p] = d(1);
-    }
+    conv.kernels.data[..4].fill(d(1));
+    conv.kernels.data[12..16].fill(d(1));
     conv.biases.data.fill(d(0));
     let mut relu = ReLU::new();
     let mut pool = MaxPool2D::new(2, 2, 2, 2, 2);
