@@ -2,7 +2,12 @@
 //! No dyadic forward/backward/update helpers are called. Only initialization
 //! copies decoded integer parameters, before either backend begins training.
 use integers::dyadic::Dyadic;
+use integers::dyadic::{Tensor, TensorView};
 use integers::nn::{Conv2D, Flatten, Linear, MaxPool2D, ReLU, Sequential};
+use integers::nn::{
+    Module, TrainingArithmetic,
+    research::{Affine, Precision},
+};
 use integers::rng::seed_rng;
 
 const SHIFT: u32 = 7;
@@ -392,9 +397,267 @@ pub fn build_models(seed: u64) -> (Sequential, CnnFp32) {
     )
 }
 
+/**
+ * Paired depth stress models for #38.
+ *
+ * A fixed pair of convolutional stages uses 3x3 spatial convolution followed
+ * by optional 1x1 convolutions, ReLU after each convolution and a 2x2 pool
+ * after each stage. 4, 8, 12, 16, and 20 convolutional layers thus keep the
+ * same spatial geometry (28 -> 13 -> 5), dense head and channel widths.
+ * More layers test gradient and precision propagation at unchanged feature
+ * map geometry; 1x1 convolutions do not expand the spatial receptive field.
+ * The extra 1x1 layers isolate gradient propagation without adding a
+ * padding implementation or silently changing the classifier dimensions.
+ *
+ * The earlier v1 narrow/deep control plateaued near 10% for BOTH backends.
+ * v2 uses an approximate He-uniform fan-in scaling (×5/2 vs original
+ * ×sqrt(6)) ONLY at initialization for layers feeding ReLU. Multiplication
+ * is deterministic integer preparation, and FP32 receives precisely the
+ * same already-initialized dyadic weights via its independent decoder.
+ * This does not change Conv2D::new or production weight initialization.
+ */
+fn scale_relu_initial_weights(weights: &mut [Dyadic]) {
+    for value in weights {
+        value.v = i32::try_from((value.v as i64 * 5) / 2)
+            .expect("depth experiment: He-scaled initial weight overflow");
+    }
+}
+
+// The reference pipeline flattens every sample, including pool outputs.
+struct Adaptive {
+    layer: Affine,
+    input: Vec<usize>,
+    output: Vec<usize>,
+}
+impl Module for Adaptive {
+    fn training_arithmetic(&self) -> TrainingArithmetic {
+        TrainingArithmetic::IntegerOnly
+    }
+    fn name(&self) -> &'static str {
+        "DepthAdaptive"
+    }
+    fn forward(&mut self, x: &TensorView) -> Tensor {
+        let mut t = x.to_tensor();
+        t.shape = self.input.clone();
+        let mut y = self.layer.forward(&t.view());
+        y.shape = vec![y.data.len()];
+        y
+    }
+    fn backward(&mut self, g: &TensorView) -> Tensor {
+        let mut t = g.to_tensor();
+        t.shape = vec![1, g.data.len()];
+        let mut dx = self.backward_batch(&t);
+        dx.shape.remove(0);
+        dx
+    }
+    fn forward_batch(&mut self, x: &Tensor) -> Tensor {
+        let mut t = x.clone();
+        t.shape.truncate(1);
+        t.shape.extend(&self.input);
+        let mut y = self.layer.forward_batch(&t);
+        y.shape = vec![x.shape[0], y.data.len() / x.shape[0]];
+        y
+    }
+    fn backward_batch(&mut self, g: &Tensor) -> Tensor {
+        let mut t = g.clone();
+        t.shape.truncate(1);
+        t.shape.extend(&self.output);
+        for d in &mut t.data {
+            let bound = (i64::from(GRAD_CLIP) << d.s) >> SHIFT;
+            d.v = i64::from(d.v).clamp(-bound, bound) as i32;
+        }
+        let mut dx = self.layer.backward_batch(&t);
+        dx.shape = vec![g.shape[0], dx.data.len() / g.shape[0]];
+        dx
+    }
+    fn update(&mut self, lr: u32) {
+        self.layer.update(lr)
+    }
+    fn zero_grad(&mut self) {
+        self.layer.zero_grad()
+    }
+}
+fn add_dense(net: &mut Sequential, l: Linear, adaptive: bool) {
+    if adaptive {
+        net.add(Adaptive {
+            input: vec![l.weights.shape[1]],
+            output: vec![l.weights.shape[0]],
+            layer: Affine::linear(l.weights, l.biases, Precision::Adaptive(32))
+                .with_momentum(1, MOM_SHIFT),
+        });
+    } else {
+        net.add(l)
+    }
+}
+fn add_depth_conv(
+    integer: &mut Sequential,
+    ops: &mut Vec<Op>,
+    cin: usize,
+    cout: usize,
+    spatial: usize,
+    kernel: usize,
+    adaptive: bool,
+) -> usize {
+    let mut conv = Conv2D::new(
+        cin, cout, kernel, kernel, spatial, spatial, SHIFT, SHIFT, BITS,
+    )
+    .with_grad_clip(GRAD_CLIP)
+    .with_momentum(MOM_SHIFT);
+    scale_relu_initial_weights(&mut conv.kernels.data);
+    ops.push(Op::Conv(Convolution::from_integer(&conv)));
+    if adaptive {
+        conv.kernels.shape = vec![cout, cin, kernel, kernel];
+        let side = spatial - kernel + 1;
+        integer.add(Adaptive {
+            input: vec![cin, spatial, spatial],
+            output: vec![cout, side, side],
+            layer: Affine::conv2d(conv.kernels, conv.biases, Precision::Adaptive(32))
+                .with_momentum(1, MOM_SHIFT),
+        });
+    } else {
+        integer.add(conv);
+    }
+    integer.add(ReLU::new());
+    ops.push(Op::Relu);
+    spatial - kernel + 1
+}
+
+pub fn build_depth_models(seed: u64, conv_layers: usize, adaptive: bool) -> (Sequential, CnnFp32) {
+    assert!(
+        matches!(conv_layers, 4 | 8 | 12 | 16 | 20),
+        "only the predeclared 4/8/12/16/20-layer depth study is supported"
+    );
+    seed_rng(seed);
+    let mut integer = Sequential::new();
+    let mut ops = Vec::new();
+    let per_stage = conv_layers / 2;
+
+    let mut spatial = add_depth_conv(&mut integer, &mut ops, 1, 4, 28, 3, adaptive);
+    for _ in 1..per_stage {
+        spatial = add_depth_conv(&mut integer, &mut ops, 4, 4, spatial, 1, adaptive);
+    }
+    integer.add(MaxPool2D::new(4, spatial, spatial, 2, 2));
+    ops.push(Op::Pool(Pool::new(4, spatial, spatial, 2, 2)));
+    spatial /= 2;
+
+    spatial = add_depth_conv(&mut integer, &mut ops, 4, 8, spatial, 3, adaptive);
+    for _ in 1..per_stage {
+        spatial = add_depth_conv(&mut integer, &mut ops, 8, 8, spatial, 1, adaptive);
+    }
+    integer.add(MaxPool2D::new(8, spatial, spatial, 2, 2));
+    ops.push(Op::Pool(Pool::new(8, spatial, spatial, 2, 2)));
+    spatial /= 2;
+    assert_eq!(spatial, 5, "frozen spatial contract");
+
+    integer.add(Flatten);
+    ops.push(Op::Flatten);
+    let mut dense = Linear::new(8 * spatial * spatial, 64, SHIFT, SHIFT, BITS)
+        .with_grad_clip(GRAD_CLIP)
+        .with_momentum(MOM_SHIFT);
+    scale_relu_initial_weights(&mut dense.weights.data);
+    ops.push(Op::Linear(Dense::from_integer(&dense)));
+    add_dense(&mut integer, dense, adaptive);
+    integer.add(ReLU::new());
+    ops.push(Op::Relu);
+    let head = Linear::new(64, 10, SHIFT, SHIFT, BITS)
+        .with_grad_clip(GRAD_CLIP)
+        .with_momentum(MOM_SHIFT);
+    ops.push(Op::Linear(Dense::from_integer(&head)));
+    add_dense(&mut integer, head, adaptive);
+
+    (
+        integer,
+        CnnFp32 {
+            ops,
+            inputs: Vec::new(),
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn depth_init_scaling_is_deterministic_and_integer_only() {
+        let mut weights = [
+            Dyadic::new(64, SHIFT),
+            Dyadic::new(-7, SHIFT),
+            Dyadic::new(0, SHIFT),
+        ];
+        scale_relu_initial_weights(&mut weights);
+        assert_eq!(
+            weights,
+            [
+                Dyadic::new(160, SHIFT),
+                Dyadic::new(-17, SHIFT),
+                Dyadic::new(0, SHIFT),
+            ]
+        );
+    }
+
+    #[test]
+    fn adaptive_depth_uses_the_same_initialization_and_restores_batch_shapes() {
+        let (_, mut control) = build_depth_models(4242, 16, false);
+        let (mut adaptive, mut reference) = build_depth_models(4242, 16, true);
+        let input: Vec<_> = (0..784).map(|i| Dyadic::new(i % 127 - 63, 7)).collect();
+        let decoded: Vec<_> = input.iter().copied().map(decode).collect();
+        let expected = control.forward(&decoded);
+        assert_eq!(expected, reference.forward(&decoded));
+        let batch = Tensor::from_vec(input.repeat(2), vec![2, 784]);
+        let y = adaptive.forward_batch(&batch);
+        assert_eq!(y.shape, [2, 10]);
+        for (v, w) in y.data.iter().zip(expected.iter().cycle()) {
+            assert!((decode(*v) - w).abs() < 0.0001);
+        }
+        // A unit gradient produces a full bias LSB at lr=2^-7. A sub-LSB
+        // update can legitimately leave every logit unchanged on this seed.
+        let dy = Tensor::from_vec(vec![Dyadic::new(1, 0); 20], vec![2, 10]);
+        let dx = adaptive.backward_batch_with_input_grad(&dy);
+        assert_eq!(dx.shape, batch.shape);
+        adaptive.update(7);
+        assert_ne!(adaptive.forward_batch(&batch).data, y.data);
+    }
+
+    #[test]
+    fn depth_models_are_deterministic_and_fp32_backpropagates() {
+        for depth in [4, 8, 12, 16, 20] {
+            let (mut integer, mut reference) = build_depth_models(1337, depth, false);
+            assert_eq!(
+                integer
+                    .layers
+                    .iter()
+                    .filter(|layer| layer.name() == "Conv2D")
+                    .count(),
+                depth
+            );
+            assert_eq!(
+                reference
+                    .ops
+                    .iter()
+                    .filter(|op| matches!(op, Op::Conv(_)))
+                    .count(),
+                depth
+            );
+            let input = vec![0.0; 784];
+            let target = vec![0.0; 10];
+            let output = reference.forward(&input);
+            assert_eq!(output.len(), 10);
+            assert!(output.iter().all(|x| x.is_finite()));
+            reference.zero_grad();
+            let prediction = reference.accumulate(&input, &target);
+            assert!(prediction < 10);
+            reference.update(7, 1);
+            assert_eq!(reference.nonfinite_parameters(), 0);
+            let zeros = integers::dyadic::Tensor::from_vec(
+                vec![Dyadic::new(0, SHIFT); 784],
+                vec![1, 28, 28],
+            );
+            integer.set_training(false);
+            let y = integer.forward(&zeros.view());
+            assert_eq!(y.data.len(), 10);
+        }
+    }
+
     #[test]
     fn pool_ties_overlap_and_gradient_scatter() {
         let mut pool = Pool::new(1, 3, 3, 2, 1);
