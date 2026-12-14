@@ -176,6 +176,20 @@ fn mul(a: i128, b: i128) -> i128 {
     nearest(a * b, Q)
 }
 
+/// Unaveraged squared-error gradient. Select the shared scale *after*
+/// subtraction: either operand's scale may lack headroom for the difference.
+pub fn mse_gradient(scores: &Tensor, targets: &Tensor) -> Tensor {
+    check(scores);
+    check(targets);
+    assert_eq!(scores.shape, targets.shape);
+    let delta: Vec<_> = lift(scores)
+        .into_iter()
+        .zip(lift(targets))
+        .map(|(x, t)| x - t)
+        .collect();
+    Block::pack(&delta, 30, &scores.shape, Precision::Adaptive(32)).tensor()
+}
+
 /// Identity shortcut around a shape-preserving integer Sequential.
 pub struct Residual {
     body: Sequential,

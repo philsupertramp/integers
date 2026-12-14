@@ -17,6 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use cnn_reference::Treatment;
 use integers::data::Dataset;
 use integers::dyadic::{Dyadic, Tensor};
 use integers::nn::{Linear, ReLU, Sequential};
@@ -53,6 +54,7 @@ enum Architecture {
     Cnn20,
 }
 struct Config {
+    treatment: Treatment,
     adaptive: bool,
     task: Task,
     backend: Backend,
@@ -77,6 +79,7 @@ impl Config {
     fn parse() -> Self {
         let args: Vec<String> = env::args().skip(1).collect();
         let mut cfg = Self {
+            treatment: Treatment::Plain,
             task: Task::Iris,
             backend: Backend::Integer,
             adaptive: false,
@@ -140,6 +143,7 @@ impl Config {
                 .get(i + 1)
                 .unwrap_or_else(|| panic!("missing value for {key}"));
             match key.as_str() {
+                "--treatment" => cfg.treatment = Treatment::parse(value),
                 "--dataset" => {
                     cfg.task = match value.as_str() {
                         "iris" => Task::Iris,
@@ -196,6 +200,13 @@ impl Config {
                 || (cfg.backend == Backend::Integer
                     && cfg.validation_only
                     && !matches!(cfg.architecture, Architecture::Dense | Architecture::Cnn))
+        );
+        assert!(
+            cfg.treatment == Treatment::Plain
+                || (cfg.validation_only
+                    && (cfg.adaptive || cfg.backend == Backend::Fp32)
+                    && !matches!(cfg.architecture, Architecture::Dense | Architecture::Cnn)),
+            "depth treatments require --validation-only with --adaptive or --backend fp32"
         );
         assert!(
             cfg.train_limit.is_none_or(|v| v > 0) && cfg.validation_limit.is_none_or(|v| v > 0),
@@ -902,8 +913,11 @@ fn main() {
                 Architecture::Cnn20 => 20,
                 _ => unreachable!("only experimental CNN depths reach this branch"),
             };
-            let (model, reference) =
-                cnn_reference::build_depth_models(cfg.seed, depth, cfg.adaptive);
+            let (model, reference) = if cfg.treatment == Treatment::Plain {
+                cnn_reference::build_depth_models(cfg.seed, depth, cfg.adaptive)
+            } else {
+                cnn_reference::build_depth_variant(cfg.seed, depth, true, cfg.treatment)
+            };
             (model, Fp32Model::Cnn(reference))
         }
     };
@@ -957,23 +971,20 @@ fn main() {
                                 correct += 1;
                             }
                         }
-                        let gradient: Tensor = y
-                            .iter()
-                            .zip(t.iter())
-                            .map(|(y, t)| {
-                                let grad = if cfg.adaptive {
-                                    assert_eq!(y.data.len(), t.data.len());
-                                    y.data
-                                        .iter()
-                                        .zip(t.data)
-                                        .map(|(&a, &b)| integers::dyadic::sub(a, b))
-                                        .collect()
-                                } else {
-                                    mse_grad(y.data, t.data)
-                                };
-                                Tensor::from_vec(grad, y.shape.to_vec())
-                            })
-                            .collect();
+                        let gradient: Tensor = if cfg.treatment.ce() {
+                            let labels: Vec<_> =
+                                ids.iter().map(|&i| data.pool.labels[i] as usize).collect();
+                            integers::nn::research::cross_entropy(&y, &labels).1
+                        } else if cfg.adaptive {
+                            integers::nn::research::mse_gradient(&y, &t)
+                        } else {
+                            y.iter()
+                                .zip(t.iter())
+                                .map(|(y, t)| {
+                                    Tensor::from_vec(mse_grad(y.data, t.data), y.shape.to_vec())
+                                })
+                                .collect()
+                        };
                         integer.backward_batch(&gradient);
                         integer.update(cfg.lr_shift);
                     }
@@ -1002,6 +1013,20 @@ fn main() {
                         timed(&mut profile.update_ns, || {
                             model.update(cfg.lr_shift, ids.len())
                         });
+                    } else if cfg.treatment != Treatment::Plain {
+                        let Fp32Model::Cnn(model) = &mut fp32 else {
+                            unreachable!()
+                        };
+                        model.zero_grad();
+                        let inputs = ids.iter().map(|&i| float_row(&data.pool, i)).collect();
+                        let targets: Vec<_> =
+                            ids.iter().map(|&i| float_target(&data.pool, i)).collect();
+                        let predictions =
+                            model.accumulate_batch(inputs, &targets, cfg.treatment.ce());
+                        for (pred, &idx) in predictions.into_iter().zip(ids) {
+                            correct += usize::from(pred == data.pool.labels[idx] as usize);
+                        }
+                        model.update(cfg.lr_shift, ids.len());
                     } else {
                         fp32.zero_grad();
                         for &idx in ids {
@@ -1129,6 +1154,13 @@ fn main() {
         Architecture::Cnn12 => "mnist_cnn_12conv_he_v2",
         Architecture::Cnn16 => "mnist_cnn_16conv_he_v2",
         Architecture::Cnn20 => "mnist_cnn_20conv_he_v2",
+    };
+    let architecture_kind = match cfg.treatment {
+        Treatment::Plain => architecture_kind.to_string(),
+        Treatment::BatchNorm => format!("{architecture_kind}_bn"),
+        Treatment::Residual => format!("{architecture_kind}_residual"),
+        Treatment::CrossEntropy => format!("{architecture_kind}_ce"),
+        Treatment::Combined => format!("{architecture_kind}_combined"),
     };
     if let Some(correct) = test_correct {
         println!(

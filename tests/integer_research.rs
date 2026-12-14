@@ -18,6 +18,16 @@ fn close(x: &Tensor, expected: &[f64], tol: f64) {
     }
 }
 #[test]
+fn adaptive_mse_selects_scale_after_subtraction() {
+    // Both operands fit Q30 but the first difference (-2.25) does not.
+    let scores = t(&[-(5 << 28), 1 << 29], 30, &[1, 2]);
+    let targets = t(&[128, 0], 7, &[1, 2]);
+    let gradient = mse_gradient(&scores, &targets);
+    assert_eq!(gradient.shape, scores.shape);
+    close(&gradient, &[-2.25, 0.5], 0.);
+}
+
+#[test]
 fn reduce_before_rounding() {
     let mut l = Affine::linear(
         t(&[8; 128], 7, &[1, 128]),

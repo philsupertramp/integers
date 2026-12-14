@@ -6,7 +6,7 @@ use integers::dyadic::{Tensor, TensorView};
 use integers::nn::{Conv2D, Flatten, Linear, MaxPool2D, ReLU, Sequential};
 use integers::nn::{
     Module, TrainingArithmetic,
-    research::{Affine, Precision},
+    research::{Affine, Norm, Precision, Residual},
 };
 use integers::rng::seed_rng;
 
@@ -258,7 +258,145 @@ impl Pool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Treatment {
+    #[default]
+    Plain,
+    BatchNorm,
+    Residual,
+    CrossEntropy,
+    Combined,
+}
+impl Treatment {
+    pub fn parse(name: &str) -> Self {
+        match name {
+            "plain" => Self::Plain,
+            "bn" => Self::BatchNorm,
+            "residual" => Self::Residual,
+            "ce" => Self::CrossEntropy,
+            "combined" => Self::Combined,
+            _ => panic!("expected plain, bn, residual, ce or combined"),
+        }
+    }
+    pub fn ce(self) -> bool {
+        matches!(self, Self::CrossEntropy | Self::Combined)
+    }
+    fn bn(self) -> bool {
+        matches!(self, Self::BatchNorm | Self::Combined)
+    }
+    fn residual(self) -> bool {
+        matches!(self, Self::Residual | Self::Combined)
+    }
+}
+
+type Rows = Vec<Vec<f32>>;
+
+// Independent FP32 population statistics over N,H,W. Train gamma/beta
+// by SGD (without momentum), just like research::Norm.
+struct BatchNorm {
+    channels: Vec<Channel>,
+    normalized: Rows,
+}
+struct Channel {
+    mean: f32,
+    var: f32,
+    inv: f32,
+    gamma: f32,
+    beta: f32,
+    dg: f32,
+    db: f32,
+}
+impl BatchNorm {
+    fn new(n: usize) -> Self {
+        Self {
+            channels: (0..n)
+                .map(|_| Channel {
+                    mean: 0.,
+                    var: 1.,
+                    inv: 1.,
+                    gamma: 1.,
+                    beta: 0.,
+                    dg: 0.,
+                    db: 0.,
+                })
+                .collect(),
+            normalized: vec![],
+        }
+    }
+    fn forward(&mut self, rows: &mut Rows, train: bool) {
+        let area = rows[0].len() / self.channels.len();
+        let count = (area * rows.len()) as f32;
+        if train {
+            self.normalized.clone_from(rows)
+        }
+        for (c, ch) in self.channels.iter_mut().enumerate() {
+            let range = c * area..(c + 1) * area;
+            let (mean, var) = if train {
+                let values = rows.iter().flat_map(|x| x[range.clone()].iter().copied());
+                let m = values.clone().sum::<f32>() / count;
+                let v = values.map(|a| (a - m).powi(2)).sum::<f32>() / count;
+                ch.mean += (m - ch.mean) / 8.;
+                ch.var += (v - ch.var) / 8.;
+                (m, v)
+            } else {
+                (ch.mean, ch.var)
+            };
+            ch.inv = 1. / (var + 1e-5).sqrt();
+            for (n, row) in rows.iter_mut().enumerate() {
+                for j in range.clone() {
+                    let z = (row[j] - mean) * ch.inv;
+                    if train {
+                        self.normalized[n][j] = z
+                    }
+                    row[j] = ch.gamma * z + ch.beta;
+                }
+            }
+        }
+    }
+    fn backward(&mut self, grad: &mut Rows) {
+        let area = grad[0].len() / self.channels.len();
+        let count = (area * grad.len()) as f32;
+        for (c, ch) in self.channels.iter_mut().enumerate() {
+            let range = c * area..(c + 1) * area;
+            let (mut dg, mut db) = (0., 0.);
+            for (g, z) in grad.iter().zip(&self.normalized) {
+                for j in range.clone() {
+                    dg += g[j] * z[j];
+                    db += g[j]
+                }
+            }
+            ch.dg += dg;
+            ch.db += db;
+            for (g, z) in grad.iter_mut().zip(&self.normalized) {
+                for j in range.clone() {
+                    g[j] = ch.gamma * ch.inv * (g[j] - (db + z[j] * dg) / count)
+                }
+            }
+        }
+    }
+    fn update(&mut self, lr: u32, n: usize) {
+        let step = 2f32.powi(-(lr as i32)) / n as f32;
+        for c in &mut self.channels {
+            c.gamma -= step * c.dg;
+            c.beta -= step * c.db
+        }
+    }
+}
+
+fn add_skip(rows: &mut Rows, skip: Rows) {
+    assert_eq!(rows.len(), skip.len());
+    for (x, y) in rows.iter_mut().zip(skip) {
+        assert_eq!(x.len(), y.len());
+        for (v, w) in x.iter_mut().zip(y) {
+            *v += w
+        }
+    }
+}
+
 enum Op {
+    BeginSkip,
+    EndSkip,
+    Norm(BatchNorm),
     Conv(Convolution),
     Relu,
     Pool(Pool),
@@ -267,61 +405,139 @@ enum Op {
 }
 pub struct CnnFp32 {
     ops: Vec<Op>,
-    inputs: Vec<Vec<f32>>,
+    inputs: Vec<Rows>,
 }
 impl CnnFp32 {
     pub fn forward(&mut self, input: &[f32]) -> Vec<f32> {
         assert_eq!(input.len(), 784, "MNIST CNN expects a 28x28 input");
+        self.forward_rows(vec![input.to_vec()], false)
+            .pop()
+            .unwrap()
+    }
+    fn forward_rows(&mut self, mut current: Rows, training: bool) -> Rows {
         self.inputs.clear();
-        let mut current = input.to_vec();
+        let mut skip = None;
         for op in &mut self.ops {
-            self.inputs.push(current.clone());
-            current = match op {
-                Op::Conv(layer) => layer.forward(&current),
-                Op::Relu => current.iter().map(|&v| v.max(0.0)).collect(),
-                Op::Pool(layer) => layer.forward(&current),
-                Op::Flatten => current,
-                Op::Linear(layer) => layer.forward(&current),
-            };
+            if training {
+                self.inputs.push(current.clone())
+            }
+            match op {
+                Op::BeginSkip => skip = Some(current.clone()),
+                Op::EndSkip => add_skip(&mut current, skip.take().unwrap()),
+                Op::Norm(n) => n.forward(&mut current, training),
+                Op::Conv(layer) => {
+                    for x in &mut current {
+                        *x = layer.forward(x)
+                    }
+                }
+                Op::Relu => {
+                    for v in current.iter_mut().flatten() {
+                        *v = v.max(0.)
+                    }
+                }
+                Op::Pool(layer) => {
+                    for x in &mut current {
+                        *x = layer.forward(x)
+                    }
+                }
+                Op::Flatten => {}
+                Op::Linear(layer) => {
+                    for x in &mut current {
+                        *x = layer.forward(x)
+                    }
+                }
+            }
         }
-        assert_eq!(current.len(), 10);
+        assert!(current.iter().all(|row| row.len() == 10));
         current
     }
     pub fn accumulate(&mut self, input: &[f32], target: &[f32]) -> usize {
         assert_eq!(target.len(), 10, "MNIST one-hot target");
-        let y = self.forward(input);
-        // Integer argmax chooses the first maximum on ties.
-        let mut prediction = 0;
-        for i in 1..y.len() {
-            if y[i] > y[prediction] {
-                prediction = i;
+        self.accumulate_batch(vec![input.to_vec()], &[target.to_vec()], false)[0]
+    }
+    pub fn accumulate_batch(&mut self, x: Rows, targets: &[Vec<f32>], ce: bool) -> Vec<usize> {
+        let scores = self.forward_rows(x, true);
+        self.backward_rows(&scores, targets, ce).0
+    }
+    fn backward_rows(
+        &mut self,
+        scores: &Rows,
+        targets: &[Vec<f32>],
+        ce: bool,
+    ) -> (Vec<usize>, Rows) {
+        assert_eq!(scores.len(), targets.len());
+        let mut grad = scores.clone();
+        let mut predictions = vec![];
+        for (g, t) in grad.iter_mut().zip(targets) {
+            assert_eq!(g.len(), t.len());
+            let mut best = 0;
+            for i in 1..g.len() {
+                if g[i] > g[best] {
+                    best = i
+                }
+            }
+            predictions.push(best);
+            if ce {
+                let max = g[best];
+                for v in &mut *g {
+                    *v = (*v - max).exp()
+                }
+                let sum = g.iter().sum::<f32>();
+                for (v, &label) in g.iter_mut().zip(t) {
+                    *v = *v / sum - f32::from(label > 0.)
+                }
+            } else {
+                for (v, y) in g.iter_mut().zip(t) {
+                    *v -= y
+                }
             }
         }
-        // d/dy [0.5 sum_j (y_j - t_j)^2] = y - t.
-        let mut grad: Vec<f32> = y.iter().zip(target).map(|(&v, &t)| v - t).collect();
-        for (op, x) in self.ops.iter_mut().zip(&self.inputs).rev() {
-            grad = match op {
-                Op::Conv(layer) => layer.backward(x, &grad),
-                Op::Relu => {
-                    assert_eq!(x.len(), grad.len());
-                    grad.iter()
-                        .zip(x)
-                        .map(|(&g, &v)| if v > 0.0 { g } else { 0.0 })
-                        .collect()
+        let mut skip = None;
+        for (op, inputs) in self.ops.iter_mut().zip(&self.inputs).rev() {
+            match op {
+                Op::EndSkip => skip = Some(grad.clone()),
+                Op::BeginSkip => add_skip(&mut grad, skip.take().unwrap()),
+                Op::Norm(n) => n.backward(&mut grad),
+                Op::Flatten => {}
+                _ => {
+                    for (x, g) in inputs.iter().zip(&mut grad) {
+                        match op {
+                            Op::Conv(layer) => *g = layer.backward(x, g),
+                            Op::Linear(layer) => *g = layer.backward(x, g),
+                            Op::Relu => {
+                                for (v, &a) in g.iter_mut().zip(x) {
+                                    if a <= 0. {
+                                        *v = 0.
+                                    }
+                                }
+                            }
+                            Op::Pool(layer) => {
+                                // Restore this sample's winners, not the last sample's.
+                                if inputs.len() > 1 {
+                                    layer.forward(x);
+                                }
+                                *g = layer.backward(g);
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
                 }
-                Op::Pool(layer) => layer.backward(&grad),
-                Op::Flatten => grad,
-                Op::Linear(layer) => layer.backward(x, &grad),
-            };
+            }
         }
-        assert_eq!(grad.len(), 784);
-        prediction
+        assert!(grad.iter().all(|row| row.len() == 784));
+        (predictions, grad)
     }
     pub fn zero_grad(&mut self) {
         for op in &mut self.ops {
             match op {
                 Op::Conv(c) => c.params.zero_grad(),
                 Op::Linear(c) => c.params.zero_grad(),
+                Op::Norm(n) => {
+                    for c in &mut n.channels {
+                        c.dg = 0.;
+                        c.db = 0.
+                    }
+                }
                 _ => {}
             }
         }
@@ -331,6 +547,7 @@ impl CnnFp32 {
             match op {
                 Op::Conv(c) => c.params.update(lr_shift, samples),
                 Op::Linear(c) => c.params.update(lr_shift, samples),
+                Op::Norm(n) => n.update(lr_shift, samples),
                 _ => {}
             }
         }
@@ -341,6 +558,12 @@ impl CnnFp32 {
             .map(|op| match op {
                 Op::Conv(c) => c.params.nonfinite(),
                 Op::Linear(c) => c.params.nonfinite(),
+                Op::Norm(n) => n
+                    .channels
+                    .iter()
+                    .flat_map(|c| [c.mean, c.var, c.gamma, c.beta])
+                    .filter(|v| !v.is_finite())
+                    .count(),
                 _ => 0,
             })
             .sum()
@@ -426,6 +649,7 @@ fn scale_relu_initial_weights(weights: &mut [Dyadic]) {
 // The reference pipeline flattens every sample, including pool outputs.
 struct Adaptive {
     layer: Affine,
+    norm: Option<Norm>,
     input: Vec<usize>,
     output: Vec<usize>,
 }
@@ -440,6 +664,9 @@ impl Module for Adaptive {
         let mut t = x.to_tensor();
         t.shape = self.input.clone();
         let mut y = self.layer.forward(&t.view());
+        if let Some(n) = &mut self.norm {
+            y = n.forward(&y.view())
+        }
         y.shape = vec![y.data.len()];
         y
     }
@@ -455,6 +682,9 @@ impl Module for Adaptive {
         t.shape.truncate(1);
         t.shape.extend(&self.input);
         let mut y = self.layer.forward_batch(&t);
+        if let Some(n) = &mut self.norm {
+            y = n.forward_batch(&y)
+        }
         y.shape = vec![x.shape[0], y.data.len() / x.shape[0]];
         y
     }
@@ -462,6 +692,9 @@ impl Module for Adaptive {
         let mut t = g.clone();
         t.shape.truncate(1);
         t.shape.extend(&self.output);
+        if let Some(n) = &mut self.norm {
+            t = n.backward_batch(&t)
+        }
         for d in &mut t.data {
             let bound = (i64::from(GRAD_CLIP) << d.s) >> SHIFT;
             d.v = i64::from(d.v).clamp(-bound, bound) as i32;
@@ -471,15 +704,27 @@ impl Module for Adaptive {
         dx
     }
     fn update(&mut self, lr: u32) {
+        if let Some(n) = &mut self.norm {
+            n.update(lr)
+        }
         self.layer.update(lr)
     }
     fn zero_grad(&mut self) {
+        if let Some(n) = &mut self.norm {
+            n.zero_grad()
+        }
         self.layer.zero_grad()
+    }
+    fn set_training(&mut self, training: bool) {
+        if let Some(n) = &mut self.norm {
+            n.set_training(training)
+        }
     }
 }
 fn add_dense(net: &mut Sequential, l: Linear, adaptive: bool) {
     if adaptive {
         net.add(Adaptive {
+            norm: None,
             input: vec![l.weights.shape[1]],
             output: vec![l.weights.shape[0]],
             layer: Affine::linear(l.weights, l.biases, Precision::Adaptive(32))
@@ -489,6 +734,11 @@ fn add_dense(net: &mut Sequential, l: Linear, adaptive: bool) {
         net.add(l)
     }
 }
+#[derive(Clone, Copy)]
+struct DepthOptions {
+    adaptive: bool,
+    treatment: Treatment,
+}
 fn add_depth_conv(
     integer: &mut Sequential,
     ops: &mut Vec<Op>,
@@ -496,7 +746,7 @@ fn add_depth_conv(
     cout: usize,
     spatial: usize,
     kernel: usize,
-    adaptive: bool,
+    options: DepthOptions,
 ) -> usize {
     let mut conv = Conv2D::new(
         cin, cout, kernel, kernel, spatial, spatial, SHIFT, SHIFT, BITS,
@@ -505,10 +755,14 @@ fn add_depth_conv(
     .with_momentum(MOM_SHIFT);
     scale_relu_initial_weights(&mut conv.kernels.data);
     ops.push(Op::Conv(Convolution::from_integer(&conv)));
-    if adaptive {
+    if options.treatment.bn() {
+        ops.push(Op::Norm(BatchNorm::new(cout)))
+    }
+    if options.adaptive {
         conv.kernels.shape = vec![cout, cin, kernel, kernel];
         let side = spatial - kernel + 1;
         integer.add(Adaptive {
+            norm: options.treatment.bn().then(|| Norm::batch(cout)),
             input: vec![cin, spatial, spatial],
             output: vec![cout, side, side],
             layer: Affine::conv2d(conv.kernels, conv.biases, Precision::Adaptive(32))
@@ -517,12 +771,64 @@ fn add_depth_conv(
     } else {
         integer.add(conv);
     }
-    integer.add(ReLU::new());
-    ops.push(Op::Relu);
     spatial - kernel + 1
 }
 
+fn stage(
+    integer: &mut Sequential,
+    ops: &mut Vec<Op>,
+    cin: usize,
+    cout: usize,
+    spatial: usize,
+    depth: usize,
+    options: DepthOptions,
+) -> usize {
+    let side = add_depth_conv(integer, ops, cin, cout, spatial, 3, options);
+    integer.add(ReLU::new());
+    ops.push(Op::Relu);
+    // Keep stage transitions outside shortcuts. Pair the shape-preserving
+    // 1x1 convolutions; the odd final convolution gets a one-layer shortcut.
+    let mut remaining = depth - 1;
+    while remaining > 0 {
+        if options.treatment.residual() {
+            let mut branch = Sequential::new();
+            ops.push(Op::BeginSkip);
+            let count = remaining.min(2);
+            for i in 0..count {
+                if i > 0 {
+                    branch.add(ReLU::new());
+                    ops.push(Op::Relu);
+                }
+                add_depth_conv(&mut branch, ops, cout, cout, side, 1, options);
+            }
+            integer.add(Residual::new(branch));
+            ops.push(Op::EndSkip);
+            remaining -= count;
+        } else {
+            add_depth_conv(integer, ops, cout, cout, side, 1, options);
+            remaining -= 1;
+        }
+        integer.add(ReLU::new());
+        ops.push(Op::Relu);
+    }
+    integer.add(MaxPool2D::new(cout, side, side, 2, 2));
+    ops.push(Op::Pool(Pool::new(cout, side, side, 2, 2)));
+    side / 2
+}
+
 pub fn build_depth_models(seed: u64, conv_layers: usize, adaptive: bool) -> (Sequential, CnnFp32) {
+    build_depth_variant(seed, conv_layers, adaptive, Treatment::Plain)
+}
+pub fn build_depth_variant(
+    seed: u64,
+    conv_layers: usize,
+    adaptive: bool,
+    treatment: Treatment,
+) -> (Sequential, CnnFp32) {
+    assert!(
+        adaptive || treatment == Treatment::Plain,
+        "interventions require adaptive layers"
+    );
     assert!(
         matches!(conv_layers, 4 | 8 | 12 | 16 | 20),
         "only the predeclared 4/8/12/16/20-layer depth study is supported"
@@ -532,21 +838,12 @@ pub fn build_depth_models(seed: u64, conv_layers: usize, adaptive: bool) -> (Seq
     let mut ops = Vec::new();
     let per_stage = conv_layers / 2;
 
-    let mut spatial = add_depth_conv(&mut integer, &mut ops, 1, 4, 28, 3, adaptive);
-    for _ in 1..per_stage {
-        spatial = add_depth_conv(&mut integer, &mut ops, 4, 4, spatial, 1, adaptive);
-    }
-    integer.add(MaxPool2D::new(4, spatial, spatial, 2, 2));
-    ops.push(Op::Pool(Pool::new(4, spatial, spatial, 2, 2)));
-    spatial /= 2;
-
-    spatial = add_depth_conv(&mut integer, &mut ops, 4, 8, spatial, 3, adaptive);
-    for _ in 1..per_stage {
-        spatial = add_depth_conv(&mut integer, &mut ops, 8, 8, spatial, 1, adaptive);
-    }
-    integer.add(MaxPool2D::new(8, spatial, spatial, 2, 2));
-    ops.push(Op::Pool(Pool::new(8, spatial, spatial, 2, 2)));
-    spatial /= 2;
+    let options = DepthOptions {
+        adaptive,
+        treatment,
+    };
+    let spatial = stage(&mut integer, &mut ops, 1, 4, 28, per_stage, options);
+    let spatial = stage(&mut integer, &mut ops, 4, 8, spatial, per_stage, options);
     assert_eq!(spatial, 5, "frozen spatial contract");
 
     integer.add(Flatten);
@@ -577,6 +874,130 @@ pub fn build_depth_models(seed: u64, conv_layers: usize, adaptive: bool) -> (Seq
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fp32_channel_statistics_and_frozen_eval() {
+        let mut bn = BatchNorm::new(2);
+        let mut x = vec![vec![1., 1., 5., 5.], vec![3., 3., 5., 5.]];
+        bn.forward(&mut x, true);
+        assert!((x[0][0] + 1.).abs() < 1e-5 && x[1][2] == 0.);
+        let mut dy = vec![vec![1.; 4], vec![1.; 4]];
+        bn.backward(&mut dy);
+        assert!(dy.iter().flatten().all(|v| v.abs() < 1e-6));
+        bn.update(2, 2);
+        let mut eval = vec![vec![1., 3., 5., 5.]];
+        bn.forward(&mut eval, false);
+        assert!((eval[0][0] - 0.25).abs() < 1e-5);
+        assert!((eval[0][2] - (4.375 / 0.87501_f32.sqrt() - 0.5)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn combined_depth_preserves_stages_and_uses_eight_shortcuts() {
+        let (mut integer, reference) = build_depth_variant(4242, 16, true, Treatment::Combined);
+        assert_eq!(
+            reference
+                .ops
+                .iter()
+                .filter(|op| matches!(op, Op::Norm(_)))
+                .count(),
+            16
+        );
+        assert_eq!(
+            reference
+                .ops
+                .iter()
+                .filter(|op| matches!(op, Op::BeginSkip))
+                .count(),
+            8
+        );
+        let input = Tensor::from_vec(
+            (0..784).map(|i| Dyadic::new(i % 127 - 63, 7)).collect(),
+            vec![1, 784],
+        );
+        let scores = integer.forward_batch(&input);
+        let (_, g) = integers::nn::research::cross_entropy(&scores, &[3]);
+        integer.backward_batch(&g);
+        integer.update(7);
+        integer.set_training(false);
+        let eval = integer.forward_batch(&input);
+        let single = integer.forward(&input.iter().next().unwrap());
+        for (&a, &b) in eval.data.iter().zip(&single.data) {
+            assert!((decode(a) - decode(b)).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn matched_interventions_train_and_evaluate() {
+        let input: Vec<_> = (0..1568).map(|i| Dyadic::new(i % 127 - 63, 7)).collect();
+        let rows: Vec<Vec<_>> = input
+            .chunks(784)
+            .map(|r| r.iter().copied().map(decode).collect())
+            .collect();
+        let batch = Tensor::from_vec(input, vec![2, 784]);
+        let mut targets = vec![vec![0.; 10]; 2];
+        targets[0][1] = 1.;
+        targets[1][2] = 1.;
+        for treatment in [
+            Treatment::BatchNorm,
+            Treatment::Residual,
+            Treatment::CrossEntropy,
+            Treatment::Combined,
+        ] {
+            let (mut integer, mut reference) = build_depth_variant(1337, 4, true, treatment);
+            integer.set_training(true);
+            let y = integer.forward_batch(&batch);
+            let scores = reference.forward_rows(rows.clone(), true);
+            for (v, w) in y.data.iter().zip(scores.iter().flatten()) {
+                assert!(
+                    (decode(*v) - w).abs() < 0.002,
+                    "{treatment:?}: {} vs {w}",
+                    decode(*v)
+                );
+            }
+            let grad = if treatment.ce() {
+                integers::nn::research::cross_entropy(&y, &[1, 2]).1
+            } else {
+                let t = Tensor::from_vec(
+                    targets
+                        .iter()
+                        .flatten()
+                        .map(|&v| Dyadic::new(v as i32, 0))
+                        .collect(),
+                    vec![2, 10],
+                );
+                integers::nn::research::mse_gradient(&y, &t)
+            };
+            let dx = integer.backward_batch_with_input_grad(&grad);
+            let (_, dx_ref) = reference.backward_rows(&scores, &targets, treatment.ce());
+            if !treatment.ce() {
+                for ((g, y), t) in grad
+                    .data
+                    .iter()
+                    .zip(scores.iter().flatten())
+                    .zip(targets.iter().flatten())
+                {
+                    assert!(
+                        (decode(*g) - (y - t)).abs() < 0.002,
+                        "{treatment:?} loss {} vs {}",
+                        decode(*g),
+                        y - t
+                    );
+                }
+            }
+            for (v, w) in dx.data.iter().zip(dx_ref.iter().flatten()) {
+                assert!(
+                    (decode(*v) - w).abs() < 0.003,
+                    "{treatment:?} dx: {} vs {w}",
+                    decode(*v)
+                );
+            }
+            integer.update(7);
+            reference.update(7, 2);
+            integer.set_training(false);
+            let eval = integer.forward_batch(&batch);
+            assert_eq!(eval.shape, [2, 10]);
+            assert!(reference.forward(&rows[0]).iter().all(|v| v.is_finite()));
+        }
+    }
     #[test]
     fn depth_init_scaling_is_deterministic_and_integer_only() {
         let mut weights = [

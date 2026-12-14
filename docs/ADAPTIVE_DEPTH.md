@@ -49,3 +49,86 @@ output clipping; the adaptive variant uses a symmetric 32-bit budget and
 straight-through saturation. Loss subtraction aligns scales. Parameter
 storage remains Q7. RNG draw order can differ between arms. The intervention
 is a bundle; a difference cannot identify the effect of any single change.
+
+## Architecture and loss interventions
+
+The follow-up to PR #68 tests whether normalizing activations, adding
+identity paths or changing the classification objective improves the
+16-layer model. These change different parts of training. A gain in one
+arm does not establish a general effect of regularization.
+
+```sh
+cargo build --locked --release --example held_out
+python3 experiments/validate_depth.py data/mnist reports/interventions-screen --interventions
+python3 experiments/validate_depth.py data/mnist reports/interventions-confirm --interventions --full
+```
+
+Each command runs 30 trials: five treatments × three seeds × adaptive i32
+and FP32. The short and full budgets are as above, both at depth 16.
+The output directory must not already exist. `scores.csv` contains the
+final validation percentage for each pair. JSON `architecture_kind`
+appends the treatment name for non-plain runs.
+
+| `--treatment` | BatchNorm | Identity shortcuts | Loss |
+|---|---|---|---|
+| `plain` | No | No | Half squared error |
+| `bn` | Yes | No | Half squared error |
+| `residual` | No | Yes | Half squared error |
+| `ce` | No | No | Softmax cross-entropy |
+| `combined` | Yes | Yes | Softmax cross-entropy |
+
+For a single trial, from the repository root:
+
+```sh
+target/release/examples/held_out --dataset mnist --architecture cnn16 \
+  --backend integer --adaptive --treatment combined --validation-only \
+  --epochs 4 --batch-size 32 --train-limit 1024 --validation-limit 512 \
+  --seed 4242 --lr-shift 7 --data-dir data/mnist --report reports/combined.json
+```
+
+Use `--backend fp32` in place of `--backend integer --adaptive` for the
+matched scalar reference. Non-plain variants require validation-only mode
+and one of the depth architectures. The official MNIST test is excluded.
+
+- **BatchNorm** follows each convolution, before its ReLU or residual
+  addition. Both implementations normalize over N,H,W per channel, initialize
+  gain/offset to 1/0, and update them with SGD. Running population statistics
+  use 1/8 new weight and freeze for validation. The integer adapter preserves
+  the spatial layout until after normalization. The FP32 reference processes
+  whole minibatches and restores sample-specific max-pool routes for backward.
+- **Residuals** skip consecutive pairs of shape-preserving 1×1 convolutions,
+  with a final singleton shortcut per stage. The first 3×3 convolution and
+  pooling are outside the shortcuts. ReLU follows each addition. At depth 16
+  this gives eight skips, retaining the original 16 convolutions and dense head.
+- **Cross-entropy** consumes raw logits and hard labels. Both backends compute
+  the unaveraged gradient `softmax(logits) - one_hot`; parameter updates
+  average once over the batch. The squared-error arms retain the original
+  127/128 target on the correct class. The adaptive gradient now subtracts
+  in wide Q30 before choosing the result scale, avoiding premature saturation
+  (e.g. −1.25 − 1 at Q30). Compare against the freshly run `plain` arm,
+  not previously published Q7/adaptive results.
+
+`cargo test --locked --test cnn_integration --test integer_research` checks
+integer and independent FP32 logits and input gradients, running statistics,
+the 16-layer layout, and loss-gradient headroom. The four-layer differential
+fixture uses absolute tolerances 0.002 for scores and 0.003 for input gradients;
+it is not a bound for arbitrary inputs or the full training trajectory.
+
+### Intervention screen (four epochs)
+
+Final validation percentages, 1,024 training images and 512 validation
+images. Columns for each seed show adaptive integer / matched FP32.
+
+| Treatment | 1337 | 2027 | 4242 | Mean |
+|---|---:|---:|---:|---:|
+| Plain | 23.44 / 26.37 | 9.57 / 9.18 | 9.18 / 9.18 | 14.06 / 14.91 |
+| BatchNorm | 21.88 / 20.31 | 12.89 / 26.37 | 27.54 / 30.86 | 20.77 / 25.85 |
+| Residual | 10.16 / 9.57 | 26.76 / 26.56 | 36.91 / 42.19 | 24.61 / 26.11 |
+| Cross-entropy | 69.34 / 70.12 | 9.18 / 9.18 | 9.57 / 9.18 | 29.36 / 29.49 |
+| Combined | 75.59 / 76.76 | 66.41 / 67.38 | 65.04 / 57.62 | 69.01 / 67.25 |
+
+The combined arm showed the strongest early learning on all three seeds
+in both backends. This comparison cannot separate pairwise interactions.
+No official test data were used. The screen was run on an Intel i9-13900HX,
+x86_64 Linux, rustc 1.95.0, `cargo build --locked --release --example held_out`,
+binary SHA-256 `7fc4d230e066b7baa266dd1f46591d0aecda272aa1142d58359fac3b35e122da`.
