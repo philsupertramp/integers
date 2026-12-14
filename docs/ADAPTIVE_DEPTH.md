@@ -132,3 +132,34 @@ in both backends. This comparison cannot separate pairwise interactions.
 No official test data were used. The screen was run on an Intel i9-13900HX,
 x86_64 Linux, rustc 1.95.0, `cargo build --locked --release --example held_out`,
 binary SHA-256 `7fc4d230e066b7baa266dd1f46591d0aecda272aa1142d58359fac3b35e122da`.
+
+### Full intervention comparison (20 epochs)
+
+The same binary, seeds, device and training-partition split were used
+with `--interventions --full`: 8,192 training and 1,042 validation images.
+All 30 trials completed. Counts below are correct predictions at epoch 20
+out of 1,042, **adaptive integer / FP32**, verified against the diagonal
+of each validation confusion matrix. Means are percentages across seeds.
+
+| Treatment | 1337 | 2027 | 4242 | Mean (%) |
+|---|---:|---:|---:|---:|
+| Plain | 897 / 905 | 102 / 100 | 100 / 874 | 35.16 / 60.11 |
+| BatchNorm | 903 / 896 | 899 / 896 | 940 / 938 | 87.72 / 87.33 |
+| Residual | 102 / 100 | 944 / 955 | 960 / 969 | 64.17 / 64.75 |
+| Cross-entropy | 938 / 945 | 100 / 100 | 100 / 958 | 36.40 / 64.08 |
+| Combined | 995 / 1002 | 998 / 999 | 989 / 987 | **95.39 / 95.59** |
+
+BatchNorm was the only individual treatment above 80% on every integer
+seed. The combined model improved the integer mean by 60.24 percentage
+points over plain adaptive training. Its worst seed was the original failure
+case, 4242, now at 94.91% versus 9.60% plain adaptive. The mean deficit
+to matched FP32 was 0.19 percentage points (six fewer correct predictions
+across the three runs). No combined trial predicted just one class, versus
+two of three plain integer trials. No reported validation outputs were
+nonfinite or at the monitored integer extrema.
+
+This demonstrates learning under the modified architecture and objective,
+not a repair of the plain network by changing precision alone. The three
+seeds reuse one development split. They do not measure independent test
+accuracy, establish which pair of changes is necessary, or support timing
+claims. No official test partition was accessed.
