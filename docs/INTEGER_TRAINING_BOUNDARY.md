@@ -12,6 +12,7 @@ Status: draft PR #29 / issue #26, candidate branch `big-refactor`. The represent
 
 | Execution operation | Implementation/function(s) | Runtime arithmetic | Integer-backend status |
 |---|---|---|---|
+| [Research operators](INTEGER_RESEARCH.md) | `nn::research::{Affine,Norm,Softmax,Gelu,Attention,Residual,cross_entropy}` | i32 blocks, i128 reductions, integer square root, shifts and fixed-point approximations | Opt-in integer modules and loss; `Residual` checks its branch |
 | Linear affine | `Linear::forward_one`, `nn::linear::forward(_batch)`, `dyadic::{mul,add,requantize}` | Integer mantissas, integer scale arithmetic, stochastic integer rounding | Allowed; numerical fixtures in #14 |
 | Linear gradients | `Linear::backward_one`, `ste_requantize`, dyadic `mul/add` | Integer | Allowed; actual clipping flags cached |
 | Conv2D | `Conv2D::forward_one/backward_one`, index helpers | Integer | Allowed; tiny oracle fixtures in #14 |
