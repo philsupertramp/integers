@@ -2,7 +2,7 @@ name: Pi 5 seed sweep tooling
 
 on:
   pull_request:
-    branches: [big-refactor]
+    branches: [master, big-refactor]
     paths:
       - 'experiments/pi5_seed_sweep.py'
       - 'experiments/pi5_interleaved_ab.py'
@@ -10,7 +10,7 @@ on:
       - 'tests/test_pi5_interleaved_ab.py'
       - '.github/workflows/pi5-seed-sweep-tools.yml'
   push:
-    branches: [big-refactor]
+    branches: [master, big-refactor]
     paths:
       - 'experiments/pi5_seed_sweep.py'
       - 'experiments/pi5_interleaved_ab.py'

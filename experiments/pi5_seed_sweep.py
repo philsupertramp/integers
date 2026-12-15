@@ -30,12 +30,16 @@ SAME_ACROSS_SEEDS = (
     "git_commit_sha", "image_reference", "build_options", "rustc",
     "dataset_manifest_sha256", "dataset_splits", "prepared_artifact_sha256",
     "split_seed", "epochs", "batch_size", "lr_shift", "architecture_kind",
-    "architecture", "quantization_shift", "output_bits", "momentum_shift",
+    "architecture", "quantization_shift", "initialization_shift", "momentum_shift",
     "grad_clip_mantissa", "train_size", "validation_size", "validation_only",
     "test_evaluated", "profile_training",
 )
 MACHINE_FIELDS = ("architecture", "hardware_model", "kernel", "cpu_limit",
                   "memory_limit_bytes")
+DENSE_PRECISION = {
+    "integer": {"output_bits": 31, "scaling_policy": "fixed"},
+    "fp32": {"output_bits": 32, "scaling_policy": "fp32"},
+}
 
 
 def valid_name(value: str) -> str:
@@ -176,14 +180,35 @@ def kubectl_json(kubectl: str, namespace: str, kind: str, name: str) -> dict:
         check=True, capture_output=True, text=True).stdout)
 
 
+def verify_precision(runs: list[dict]) -> None:
+    """Check each seed against the dense backend contract, not its paired run."""
+    if [r.get("backend") for r in runs] != ["integer", "fp32"]:
+        raise ValueError("expected integer then FP32 pair")
+    # Historical images recorded the control's budget for both backends.
+    # Only accept that layout for an entirely legacy pair. initialization_shift
+    # in SAME_ACROSS_SEEDS prevents mixing report generations in one sweep.
+    legacy = all("initialization_shift" not in r and "scaling_policy" not in r
+                 for r in runs)
+    for run in runs:
+        backend = run["backend"]
+        expected = {"output_bits": 31} if legacy else DENSE_PRECISION[backend]
+        for key, value in expected.items():
+            if run.get(key) != value:
+                raise ValueError(f"seed {run.get('seed')} {backend}: wrong {key}")
+        if not legacy and ("initialization_shift" not in run or
+                           run["initialization_shift"] != run.get("quantization_shift")):
+            raise ValueError(f"seed {run.get('seed')} {backend}: wrong initialization_shift")
+
+
 def verify_report(raw: bytes, seed: int, index: int,
                   config: dict) -> dict:
     report = json.loads(raw)
     if not isinstance(report, dict) or report.get("schema_version") != 1:
         raise ValueError(f"seed {seed}: unsupported benchmark schema")
     runs = report.get("runs")
-    if not isinstance(runs, list) or [r.get("backend") for r in runs] != ["integer", "fp32"]:
+    if not isinstance(runs, list):
         raise ValueError(f"seed {seed}: expected integer then FP32 pair")
+    verify_precision(runs)
     for run in runs:
         for key, expected in {
             "seed": seed, "indexed_job_seeds": config["seeds"],
@@ -217,6 +242,7 @@ def verify_report(raw: bytes, seed: int, index: int,
 def ensure_same_protocol(reports: list[dict]) -> None:
     reference = reports[0]["runs"][0]
     for report in reports:
+        verify_precision(report["runs"])
         for run in report["runs"]:
             for key in SAME_ACROSS_SEEDS:
                 if run.get(key) != reference.get(key):
