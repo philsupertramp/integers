@@ -292,6 +292,17 @@ impl Treatment {
 
 type Rows = Vec<Vec<f32>>;
 
+pub fn predict_class(scores: &[f32]) -> usize {
+    // Match integer argmax: the last maximum wins a tie.
+    let mut best = 0;
+    for i in 1..scores.len() {
+        if scores[i] >= scores[best] {
+            best = i;
+        }
+    }
+    best
+}
+
 // Independent FP32 population statistics over N,H,W. Train gamma/beta
 // by SGD (without momentum), just like research::Norm.
 struct BatchNorm {
@@ -471,12 +482,7 @@ impl CnnFp32 {
         let mut predictions = vec![];
         for (g, t) in grad.iter_mut().zip(targets) {
             assert_eq!(g.len(), t.len());
-            let mut best = 0;
-            for i in 1..g.len() {
-                if g[i] > g[best] {
-                    best = i
-                }
-            }
+            let best = predict_class(g);
             predictions.push(best);
             if ce {
                 let max = g[best];
@@ -879,6 +885,15 @@ pub fn build_depth_variant(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fp32_and_integer_predictions_agree_on_ties() {
+        for (scores, expected) in [([0, 0, 0, 0], 3), ([2, 1, 2, 0], 2)] {
+            let integer = scores.map(|v| Dyadic::new(v, 7));
+            let fp32 = integer.map(decode);
+            assert_eq!(integers::argmax(&integer), expected);
+            assert_eq!(predict_class(&fp32), expected);
+        }
+    }
     #[test]
     fn fp32_channel_statistics_and_frozen_eval() {
         let mut bn = BatchNorm::new(2);

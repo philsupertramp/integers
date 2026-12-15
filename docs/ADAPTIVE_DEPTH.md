@@ -126,6 +126,9 @@ corrected 20-epoch trajectory. The current runner starts each integer
 evaluation with seed `0x4556414c` and restores the thread's training RNG
 on return or unwind. The shared softmax primitive now rounds cumulative
 probability mass, which can also change the cross-entropy training path.
+Later review fixes center the normalization backward projection and make
+both CNN backends select the last maximum when logits tie. These affect
+training updates and reported accuracy, respectively.
 
 Run `cargo test --locked --example held_out validation_size` to compare
 post-update predictions and the next training draw with zero, one and two

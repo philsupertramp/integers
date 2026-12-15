@@ -73,6 +73,29 @@ fn softmax_oracle() {
     close(&g, &[0.24472847, -0.33475904, 0.09003057], 0.00002);
 }
 #[test]
+fn low_variance_normalization_cancels_constant_upstream() {
+    for (mut layer, shape) in [(Norm::batch(1), [3, 1]), (Norm::layer(3), [1, 3])] {
+        layer.forward_batch(&t(&[0, 0, 1], 7, &shape));
+        close(&layer.backward_batch(&t(&[64; 3], 0, &shape)), &[0.; 3], 0.);
+    }
+
+    seed_rng(1337);
+    let mut affine = Affine::linear(
+        t(&[8192], 20, &[1, 1]),
+        t(&[0], 20, &[1]),
+        Precision::Adaptive(32),
+    );
+    let original = affine.weights();
+    let mut norm = Norm::batch(1);
+    let y = affine.forward_batch(&t(&[0, 0, 1], 0, &[3, 1]));
+    norm.forward_batch(&y);
+    let dy = norm.backward_batch(&t(&[64; 3], 0, &[3, 1]));
+    affine.backward_batch(&dy);
+    affine.update(7);
+    assert_eq!(affine.weights().data, original.data);
+}
+
+#[test]
 fn normalization_oracles() {
     let mut b = Norm::batch(1);
     let x = t(&[-1, 1], 0, &[2, 1]);

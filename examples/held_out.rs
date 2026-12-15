@@ -775,13 +775,7 @@ fn accuracy_fp32(model: &mut Fp32Model, ds: &Dataset, ids: &[usize]) -> Evaluati
     for &i in ids {
         let values = model.forward_outputs(&float_row(ds, i));
         let predicted = if let Fp32Model::Cnn(_) = model {
-            let mut best = 0;
-            for j in 1..values.len() {
-                if values[j] > values[best] {
-                    best = j;
-                }
-            }
-            best
+            cnn_reference::predict_class(&values)
         } else {
             // Preserve the previously measured dense reference convention.
             values

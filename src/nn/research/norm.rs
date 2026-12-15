@@ -120,7 +120,7 @@ impl Module for Norm {
         assert_eq!(g.shape, self.shape);
         let mut dx = fixed(g);
         let count = (dx.len() / self.sigma.len()) as i128;
-        let mut sums = vec![(0, 0); self.sigma.len()];
+        let mut sums = vec![(0, 0, 0); self.sigma.len()];
         for (i, a) in dx.iter_mut().enumerate() {
             let (j, c) = self.index(i);
             let z = self.normalized[i];
@@ -129,12 +129,23 @@ impl Module for Norm {
             *a = mul(*a, self.gamma.value.values[c] as i128 * 16);
             sums[j].0 += *a;
             sums[j].1 += *a * z;
+            sums[j].2 += z;
         }
+        let projection: Vec<_> = sums
+            .into_iter()
+            .map(|(sum, dot, sum_z)| {
+                let mean = nearest(sum, count);
+                // Cached z is rounded and need not sum to zero. Center the
+                // upstream gradient before taking its dot product with z.
+                let cov = nearest(dot - mean * sum_z, count * Q);
+                (mean, cov, nearest(sum_z, count))
+            })
+            .collect();
         for (i, a) in dx.iter_mut().enumerate() {
             let j = self.index(i).0;
             if !self.frozen {
-                let (s, sz) = sums[j];
-                *a -= nearest(s, count) + mul(self.normalized[i], nearest(sz, count * Q));
+                let (mean, cov, mean_z) = projection[j];
+                *a -= mean + mul(self.normalized[i] - mean_z, cov);
             }
             *a = nearest(*a * Q, self.sigma[j]);
         }
