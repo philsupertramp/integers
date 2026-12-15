@@ -43,8 +43,11 @@ No residuals, BatchNorm or cross-entropy are introduced in this comparison.
 
 `--adaptive` switches the convolution and dense layers together to wide
 reductions, adaptive i32 output and propagated-gradient scaling, and grouped
-velocity. The reported shift and clip are the initialization/base Q7 values;
-the adapter rescales the gradient bound. The original backend uses 31-bit
+velocity. `initialization_shift` and the legacy `quantization_shift` record
+Q7 initialization; the adapter rescales the gradient bound. The runner checks
+`scaling_policy` and `output_bits` separately: `fixed`/31 for the original
+backend, `adaptive_per_tensor`/32 for adaptive activations and propagated
+gradients, and `fp32`/32 for the floating-point reference. The original backend uses 31-bit
 output clipping; the adaptive variant uses a symmetric 32-bit budget and
 straight-through saturation. Loss subtraction aligns scales. Parameter
 storage remains Q7. RNG draw order can differ between arms. The intervention
@@ -113,6 +116,21 @@ integer and independent FP32 logits and input gradients, running statistics,
 the 16-layer layout, and loss-gradient headroom. The four-layer differential
 fixture uses absolute tolerances 0.002 for scores and 0.003 for input gradients;
 it is not a bound for arbitrary inputs or the full training trajectory.
+
+### PR review: reproducibility correction
+
+The original tables below describe the **pre-review binary** at `9fc0903`.
+Validation consumed training RNG draws, so validation size could change
+later updates. Those measurements are historical, not evidence for the
+corrected 20-epoch trajectory. The current runner starts each integer
+evaluation with seed `0x4556414c` and restores the thread's training RNG
+on return or unwind. The shared softmax primitive now rounds cumulative
+probability mass, which can also change the cross-entropy training path.
+
+Run `cargo test --locked --example held_out validation_size` to compare
+post-update predictions and the next training draw with zero, one and two
+validation examples. `cargo test --locked --test integer_research constant`
+checks exact cancellation in the Softmax and attention derivatives.
 
 ### Intervention screen (four epochs)
 

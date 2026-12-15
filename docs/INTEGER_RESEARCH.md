@@ -55,7 +55,9 @@ backward, and `set_training(false)` for evaluation.
   start at 0/1 and receive 1/8 new weight per training batch. Evaluation freezes
   those statistics. `Norm::layer(D)` reduces over the final dimension. Both
   train Q20 gain and offset with SGD and differentiate through normalization.
-- `Softmax` differentiates the full last-axis Jacobian. `cross_entropy` returns
+- `Softmax` differentiates the full last-axis Jacobian. Q24 probabilities
+  are differences of rounded cumulative sums, preserving exact unit mass
+  and zero derivatives for constant upstream gradients. `cross_entropy` returns
   per-sample losses and unaveraged `p − one_hot` gradients for `[N,classes]`;
   stable log-sum-exp uses range reduction and an odd-power series. Exponentials
   use repeated squaring with Q48 intermediates and discard tails beyond 32.
@@ -69,6 +71,7 @@ backward, and `set_training(false)` for evaluation.
 
 ## Smoke evidence
 
+Historical smoke results before the probability rounding fix.
 Local x86_64 i9-13900HX, rustc 1.95.0, release profile, seed 4242, same
 initial weights across arms, 100 steps, momentum 1/2, learning rate 1/32.
 Iris uses the bundled TSV files (130 train, 20 evaluation), features divided

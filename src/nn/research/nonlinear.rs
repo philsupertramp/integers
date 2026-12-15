@@ -14,9 +14,15 @@ fn exp_neg(x: i128) -> i128 {
 fn probabilities(row: &[i128]) -> (Vec<i128>, i128, i128) {
     let max = *row.iter().max().unwrap();
     let mut p: Vec<_> = row.iter().map(|&x| exp_neg(max - x)).collect();
-    let z = p.iter().sum();
+    let z: i128 = p.iter().sum();
+    // Round cumulative mass, then difference successive boundaries. Each
+    // probability stays within one Q24 unit and the last boundary is exactly Q.
+    let (mut mass, mut previous) = (0, 0);
     for v in &mut p {
-        *v = nearest(*v * Q, z)
+        mass += *v;
+        let boundary = nearest(mass * Q, z);
+        *v = boundary - previous;
+        previous = boundary;
     }
     (p, max, z)
 }

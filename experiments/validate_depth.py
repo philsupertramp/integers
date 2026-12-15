@@ -10,6 +10,7 @@ from pathlib import Path
 
 SEEDS = (1337, 2027, 4242)
 ARMS = ("integer", "adaptive", "fp32")
+OUTPUT_FORMAT = {"integer": ("fixed", 31), "adaptive": ("adaptive_per_tensor", 32), "fp32": ("fp32", 32)}
 TREATMENTS = ("plain", "bn", "residual", "ce", "combined")
 IDX = {
     "train-images-idx3-ubyte": "ba891046e6505d7aadcbbe25680a0738ad16aec93bde7f9b65e87a2fc25776db",
@@ -56,7 +57,10 @@ def main():
         with path.with_suffix(".log").open("w") as log:
             subprocess.run(cmd, check=True, stdout=log, stderr=subprocess.STDOUT)
         report = json.loads(path.read_text())
+        scaling_policy, output_bits = OUTPUT_FORMAT[arm]
         expected = dict(backend=arm, seed=seed, validation_only=True, test_evaluated=False,
+                        quantization_shift=7, initialization_shift=7,
+                        scaling_policy=scaling_policy, output_bits=output_bits,
                         test_size=0, train_size=train, validation_size=val, epochs=epochs,
                         architecture_kind=f"mnist_cnn_{depth}conv_he_v2", split_seed=81985529216486895)
         if treatment != "plain":

@@ -47,6 +47,25 @@ fn reduce_before_rounding() {
     close(&c.weights(), &[-0.1875], 0.);
 }
 #[test]
+fn softmax_constant_upstream_has_zero_gradient() {
+    let mut layer = Softmax::default();
+    let p = layer.forward_batch(&t(&[0; 3], 0, &[1, 3]));
+    assert_eq!(p.data.iter().map(|d| d.to_f64()).sum::<f64>(), 1.);
+    let dx = layer.backward_batch(&t(&[128; 3], 0, &[1, 3]));
+    close(&dx, &[0.; 3], 0.);
+}
+
+#[test]
+fn attention_constant_values_have_zero_query_and_key_gradients() {
+    let mut layer = Attention::default();
+    let y = layer.forward_batch(&t(&[128; 9], 0, &[1, 3, 3, 1]));
+    close(&y, &[128.; 3], 0.);
+    let dx = layer.backward_batch(&t(&[128; 3], 0, &[1, 3, 1]));
+    assert_eq!(dx.shape, [1, 3, 3, 1]);
+    assert!(dx.data[..6].iter().all(|d| d.v == 0), "{:?}", &dx.data[..6]);
+}
+
+#[test]
 fn softmax_oracle() {
     let x = t(&[0, 1, -1], 0, &[1, 3]);
     let (loss, g) = cross_entropy(&x, &[1]);

@@ -701,6 +701,12 @@ struct Evaluation {
     max_abs_output: f64,
 }
 fn accuracy_integer(model: &mut Sequential, ds: &Dataset, ids: &[usize]) -> Evaluation {
+    // Restart the evaluation stream on each call so validation size cannot
+    // affect training draws or the rounding of a shared evaluation prefix.
+    integers::rng::with_rng_seed(0x4556_414c, || evaluate_integer(model, ds, ids))
+}
+
+fn evaluate_integer(model: &mut Sequential, ds: &Dataset, ids: &[usize]) -> Evaluation {
     let mut stats = Evaluation {
         correct: 0,
         predicted_counts: vec![0; ds.n_classes],
@@ -722,6 +728,41 @@ fn accuracy_integer(model: &mut Sequential, ds: &Dataset, ids: &[usize]) -> Eval
     }
     stats
 }
+#[test]
+fn validation_size_does_not_change_subsequent_updates() {
+    let ds = Dataset {
+        inputs: Tensor::from_vec(
+            (0..1568).map(|i| Dyadic::new(i % 127 - 63, 7)).collect(),
+            vec![2, 784],
+        ),
+        labels: vec![1, 2],
+        targets: Tensor::zeros(vec![2, 10]),
+        n_classes: 10,
+        input_shift: 7,
+    };
+    let train = |ids: &[usize]| {
+        let (mut model, _) = cnn_reference::build_depth_variant(1337, 4, true, Treatment::Combined);
+        for _ in 0..2 {
+            model.set_training(false);
+            accuracy_integer(&mut model, &ds, ids);
+            model.set_training(true);
+            model.zero_grad();
+            let logits = model.forward_batch(&ds.inputs);
+            let (_, g) = integers::nn::research::cross_entropy(&logits, &[1, 2]);
+            model.backward_batch(&g);
+            model.update(7);
+        }
+        let next = integers::rng::rng_next();
+        // Use identical probe rounding so differing logits reflect training state.
+        seed_rng(123);
+        model.set_training(false);
+        (model.forward_batch(&ds.inputs).data, next)
+    };
+    let control = train(&[]);
+    assert_eq!(train(&[0]), control);
+    assert_eq!(train(&[0, 1]), control);
+}
+
 fn accuracy_fp32(model: &mut Fp32Model, ds: &Dataset, ids: &[usize]) -> Evaluation {
     let mut stats = Evaluation {
         correct: 0,
@@ -1134,12 +1175,16 @@ fn main() {
     };
     let test_evaluation_ms = evaluation_start.elapsed().as_millis();
     let total_ms = start.elapsed().as_millis();
-    let backend = if cfg.adaptive {
-        "adaptive"
+    let (backend, scaling_policy, output_bits) = if cfg.adaptive {
+        (
+            "adaptive",
+            "adaptive_per_tensor",
+            cnn_reference::ADAPTIVE_BITS,
+        )
     } else if cfg.backend == Backend::Integer {
-        "integer"
+        ("integer", "fixed", OUTPUT_BITS)
     } else {
-        "fp32"
+        ("fp32", "fp32", 32)
     };
     let task = if cfg.task == Task::Iris {
         "iris"
@@ -1189,7 +1234,7 @@ fn main() {
         format!("{:.6}", pct(n, data.test.len()))
     });
     let payload = format!(
-        "{{\n  \"schema\": 1, \"dataset\": \"{task}\", \"backend\": \"{backend}\", \"smoke\": {}, \"ci_sample\": {},\n  \"seed\": {}, \"split_seed\": {}, \"epochs\": {}, \"batch_size\": {}, \"architecture_kind\": {:?}, \"train_limit\": {}, \"validation_limit\": {},\n  \"architecture\": {:?}, \"quantization_shift\": {}, \"output_bits\": {}, \"lr_shift\": {}, \"momentum_shift\": {}, \"grad_clip_mantissa\": {},\n  \"train_size\": {}, \"validation_size\": {}, \"test_size\": {},\n  \"validation_only\": {}, \"profile_training\": {}, \"test_evaluated\": {}, \"test_correct\": {}, \"test_accuracy_pct\": {}, \"wall_ms\": {}, \"peak_rss_kb\": {}, \"dataset_loading_ms\": {}, \"model_initialization_ms\": {}, \"test_evaluation_ms\": {},\n  \"learning_curve\": [{}]\n}}\n",
+        "{{\n  \"schema\": 1, \"dataset\": \"{task}\", \"backend\": \"{backend}\", \"smoke\": {}, \"ci_sample\": {},\n  \"seed\": {}, \"split_seed\": {}, \"epochs\": {}, \"batch_size\": {}, \"architecture_kind\": {:?}, \"train_limit\": {}, \"validation_limit\": {},\n  \"architecture\": {:?}, \"quantization_shift\": {SHIFT}, \"initialization_shift\": {SHIFT}, \"scaling_policy\": \"{scaling_policy}\", \"output_bits\": {output_bits}, \"lr_shift\": {}, \"momentum_shift\": {}, \"grad_clip_mantissa\": {},\n  \"train_size\": {}, \"validation_size\": {}, \"test_size\": {},\n  \"validation_only\": {}, \"profile_training\": {}, \"test_evaluated\": {}, \"test_correct\": {}, \"test_accuracy_pct\": {}, \"wall_ms\": {}, \"peak_rss_kb\": {}, \"dataset_loading_ms\": {}, \"model_initialization_ms\": {}, \"test_evaluation_ms\": {},\n  \"learning_curve\": [{}]\n}}\n",
         cfg.smoke,
         cfg.ci_sample,
         cfg.seed,
@@ -1202,8 +1247,6 @@ fn main() {
         cfg.validation_limit
             .map_or("null".to_string(), |n| n.to_string()),
         dims,
-        SHIFT,
-        OUTPUT_BITS,
         cfg.lr_shift,
         MOM_SHIFT,
         GRAD_CLIP,

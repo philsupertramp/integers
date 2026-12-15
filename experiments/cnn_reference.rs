@@ -12,6 +12,7 @@ use integers::rng::seed_rng;
 
 const SHIFT: u32 = 7;
 const BITS: u32 = 31;
+pub const ADAPTIVE_BITS: u32 = 32;
 const GRAD_CLIP: i32 = 8192;
 const MOM_SHIFT: u32 = 1;
 
@@ -727,7 +728,7 @@ fn add_dense(net: &mut Sequential, l: Linear, adaptive: bool) {
             norm: None,
             input: vec![l.weights.shape[1]],
             output: vec![l.weights.shape[0]],
-            layer: Affine::linear(l.weights, l.biases, Precision::Adaptive(32))
+            layer: Affine::linear(l.weights, l.biases, Precision::Adaptive(ADAPTIVE_BITS))
                 .with_momentum(1, MOM_SHIFT),
         });
     } else {
@@ -765,8 +766,12 @@ fn add_depth_conv(
             norm: options.treatment.bn().then(|| Norm::batch(cout)),
             input: vec![cin, spatial, spatial],
             output: vec![cout, side, side],
-            layer: Affine::conv2d(conv.kernels, conv.biases, Precision::Adaptive(32))
-                .with_momentum(1, MOM_SHIFT),
+            layer: Affine::conv2d(
+                conv.kernels,
+                conv.biases,
+                Precision::Adaptive(ADAPTIVE_BITS),
+            )
+            .with_momentum(1, MOM_SHIFT),
         });
     } else {
         integer.add(conv);
