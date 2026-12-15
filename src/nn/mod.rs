@@ -56,6 +56,7 @@
 //! explicitly resetting any scale drift that accumulated across layers.
 
 mod linear;
+pub mod research;
 pub use linear::Linear;
 
 mod activations;

@@ -4,7 +4,8 @@
 
 - [#15](https://github.com/philsupertramp/integers/issues/15) and [#35](https://github.com/philsupertramp/integers/issues/35) established reproducible dense and shallow CNN MNIST results. The [deep CNN consolidation](DEEP_CNN_NUMERICAL_RESEARCH.md) documents unresolved depth-related failures; the research implementations in PRs #58–#64 were closed without merging.
 - The [physical Pi 5 acceptance test for #56](https://github.com/philsupertramp/integers/issues/56) measured 15.61% lower integer training time on the pinned dense MNIST workload, compared with the prior integer implementation. The broader Pi 5 study ([#18](https://github.com/philsupertramp/integers/issues/18)) remains open.
-- Integer-native [Softmax](https://github.com/philsupertramp/integers/issues/30) and [BatchNorm](https://github.com/philsupertramp/integers/issues/31) remain follow-up work. Their experimental floating-point implementations are excluded from the default integer backend.
+- [Opt-in integer training operators](INTEGER_RESEARCH.md) include native Softmax (#30), BatchNorm (#31), adaptive affine reductions, residuals and attention. The original floating-point layers remain excluded from the default integer backend.
+- [16-layer intervention study](ADAPTIVE_DEPTH.md#pr-review-reproducibility-correction): the original 20-epoch results predate validation RNG isolation and probability rounding fixes. Treat those measurements as historical.
 
 ## Historical candidate snapshot
 

@@ -44,7 +44,9 @@ def record(backend, seed, index, image=IMAGE):
         "architecture_kind": "dense_mlp", "architecture": [784, 128, 128, 10],
         "dataset_manifest_sha256": "manifest", "dataset_splits": {"seed": 7},
         "prepared_artifact_sha256": {"train": "hash"}, "split_seed": 7,
-        "quantization_shift": 7, "output_bits": 31,
+        "quantization_shift": 7, "initialization_shift": 7,
+        "output_bits": 31 if backend == "integer" else 32,
+        "scaling_policy": "fixed" if backend == "integer" else "fp32",
         "momentum_shift": 1, "grad_clip_mantissa": 8192,
         "machine": {"architecture": "aarch64", "hardware_model": "Raspberry Pi 5 Model B",
                     "kernel": "6.12", "cpu_limit": "200000 100000",
@@ -97,6 +99,37 @@ def fake_cluster(monkey_reports=None, status=3, pod_phase="Succeeded"):
 
 
 class Pi5SeedSweepTests(unittest.TestCase):
+    def test_precision_is_checked_per_backend_and_seed(self):
+        reports = [report(seed, i) for i, seed in enumerate(SEEDS)]
+        sweep.ensure_same_protocol(reports)
+        for backend, key, wrong in (
+                (0, "output_bits", 32), (1, "output_bits", 31),
+                (0, "scaling_policy", "adaptive_per_tensor"),
+                (1, "scaling_policy", "fixed"), (1, "initialization_shift", 8)):
+            for indices in ([1], range(len(SEEDS))):
+                with self.subTest(backend=backend, key=key, indices=indices):
+                    changed = copy.deepcopy(reports)
+                    for i in indices:
+                        changed[i]["runs"][backend][key] = wrong
+                    with self.assertRaisesRegex(ValueError, key):
+                        sweep.ensure_same_protocol(changed)
+        for key in ("output_bits", "scaling_policy"):
+            changed = copy.deepcopy(reports)
+            del changed[1]["runs"][0][key]
+            with self.assertRaisesRegex(ValueError, key):
+                sweep.ensure_same_protocol(changed)
+
+    def test_legacy_precision_requires_a_consistent_sweep(self):
+        reports = [report(seed, i) for i, seed in enumerate(SEEDS)]
+        for item in reports:
+            for run in item["runs"]:
+                del run["initialization_shift"], run["scaling_policy"]
+                run["output_bits"] = 31
+        sweep.ensure_same_protocol(reports)
+        reports[1] = report(SEEDS[1], 1)
+        with self.assertRaisesRegex(ValueError, "protocol mismatch"):
+            sweep.ensure_same_protocol(reports)
+
     def test_submit_strict_pinning_and_indexed_seriality(self):
         job = sweep.new_job("integers-perf-sweep", IMAGE, SEEDS, 2, 8192, 1042, 32, 7)
         spec = job["spec"]

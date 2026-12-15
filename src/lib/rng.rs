@@ -101,6 +101,19 @@ pub(crate) fn with_rng_state<R>(f: impl FnOnce(&mut XorShift64) -> R) -> R {
     })
 }
 
+/// Run with an independent thread-local stream, restoring the caller's
+/// exact state on return or unwind. Draws inside `f` use the usual RNG API.
+pub fn with_rng_seed<R>(seed: u64, f: impl FnOnce() -> R) -> R {
+    struct Restore(XorShift64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RNG.set(self.0);
+        }
+    }
+    let _restore = Restore(RNG.replace(XorShift64::new(seed)));
+    f()
+}
+
 /// Seed the thread-local RNG.  Call this at the start of each thread if you
 /// need reproducible stochastic rounding (e.g. in tests).
 pub fn seed_rng(s: u64) {

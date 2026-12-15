@@ -17,6 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use cnn_reference::Treatment;
 use integers::data::Dataset;
 use integers::dyadic::{Dyadic, Tensor};
 use integers::nn::{Linear, ReLU, Sequential};
@@ -46,8 +47,15 @@ enum Task {
 enum Architecture {
     Dense,
     Cnn,
+    Cnn4,
+    Cnn8,
+    Cnn12,
+    Cnn16,
+    Cnn20,
 }
 struct Config {
+    treatment: Treatment,
+    adaptive: bool,
     task: Task,
     backend: Backend,
     architecture: Architecture,
@@ -71,8 +79,10 @@ impl Config {
     fn parse() -> Self {
         let args: Vec<String> = env::args().skip(1).collect();
         let mut cfg = Self {
+            treatment: Treatment::Plain,
             task: Task::Iris,
             backend: Backend::Integer,
+            adaptive: false,
             architecture: Architecture::Dense,
             seed: 1337,
             epochs: 0,
@@ -109,6 +119,11 @@ impl Config {
                 i += 1;
                 continue;
             }
+            if key == "--adaptive" {
+                cfg.adaptive = true;
+                i += 1;
+                continue;
+            }
             if key == "--prepared-data" {
                 cfg.prepared_data = true;
                 i += 1;
@@ -128,6 +143,7 @@ impl Config {
                 .get(i + 1)
                 .unwrap_or_else(|| panic!("missing value for {key}"));
             match key.as_str() {
+                "--treatment" => cfg.treatment = Treatment::parse(value),
                 "--dataset" => {
                     cfg.task = match value.as_str() {
                         "iris" => Task::Iris,
@@ -139,6 +155,11 @@ impl Config {
                     cfg.architecture = match value.as_str() {
                         "dense" => Architecture::Dense,
                         "cnn" => Architecture::Cnn,
+                        "cnn4" => Architecture::Cnn4,
+                        "cnn8" => Architecture::Cnn8,
+                        "cnn12" => Architecture::Cnn12,
+                        "cnn16" => Architecture::Cnn16,
+                        "cnn20" => Architecture::Cnn20,
                         _ => panic!("unknown architecture: {value}"),
                     }
                 }
@@ -171,8 +192,21 @@ impl Config {
             i += 2;
         }
         assert!(
-            cfg.architecture != Architecture::Cnn || cfg.task == Task::Mnist,
+            cfg.architecture == Architecture::Dense || cfg.task == Task::Mnist,
             "CNN requires MNIST"
+        );
+        assert!(
+            !cfg.adaptive
+                || (cfg.backend == Backend::Integer
+                    && cfg.validation_only
+                    && !matches!(cfg.architecture, Architecture::Dense | Architecture::Cnn))
+        );
+        assert!(
+            cfg.treatment == Treatment::Plain
+                || (cfg.validation_only
+                    && (cfg.adaptive || cfg.backend == Backend::Fp32)
+                    && !matches!(cfg.architecture, Architecture::Dense | Architecture::Cnn)),
+            "depth treatments require --validation-only with --adaptive or --backend fp32"
         );
         assert!(
             cfg.train_limit.is_none_or(|v| v > 0) && cfg.validation_limit.is_none_or(|v| v > 0),
@@ -667,6 +701,12 @@ struct Evaluation {
     max_abs_output: f64,
 }
 fn accuracy_integer(model: &mut Sequential, ds: &Dataset, ids: &[usize]) -> Evaluation {
+    // Restart the evaluation stream on each call so validation size cannot
+    // affect training draws or the rounding of a shared evaluation prefix.
+    integers::rng::with_rng_seed(0x4556_414c, || evaluate_integer(model, ds, ids))
+}
+
+fn evaluate_integer(model: &mut Sequential, ds: &Dataset, ids: &[usize]) -> Evaluation {
     let mut stats = Evaluation {
         correct: 0,
         predicted_counts: vec![0; ds.n_classes],
@@ -688,6 +728,41 @@ fn accuracy_integer(model: &mut Sequential, ds: &Dataset, ids: &[usize]) -> Eval
     }
     stats
 }
+#[test]
+fn validation_size_does_not_change_subsequent_updates() {
+    let ds = Dataset {
+        inputs: Tensor::from_vec(
+            (0..1568).map(|i| Dyadic::new(i % 127 - 63, 7)).collect(),
+            vec![2, 784],
+        ),
+        labels: vec![1, 2],
+        targets: Tensor::zeros(vec![2, 10]),
+        n_classes: 10,
+        input_shift: 7,
+    };
+    let train = |ids: &[usize]| {
+        let (mut model, _) = cnn_reference::build_depth_variant(1337, 4, true, Treatment::Combined);
+        for _ in 0..2 {
+            model.set_training(false);
+            accuracy_integer(&mut model, &ds, ids);
+            model.set_training(true);
+            model.zero_grad();
+            let logits = model.forward_batch(&ds.inputs);
+            let (_, g) = integers::nn::research::cross_entropy(&logits, &[1, 2]);
+            model.backward_batch(&g);
+            model.update(7);
+        }
+        let next = integers::rng::rng_next();
+        // Use identical probe rounding so differing logits reflect training state.
+        seed_rng(123);
+        model.set_training(false);
+        (model.forward_batch(&ds.inputs).data, next)
+    };
+    let control = train(&[]);
+    assert_eq!(train(&[0]), control);
+    assert_eq!(train(&[0, 1]), control);
+}
+
 fn accuracy_fp32(model: &mut Fp32Model, ds: &Dataset, ids: &[usize]) -> Evaluation {
     let mut stats = Evaluation {
         correct: 0,
@@ -700,13 +775,7 @@ fn accuracy_fp32(model: &mut Fp32Model, ds: &Dataset, ids: &[usize]) -> Evaluati
     for &i in ids {
         let values = model.forward_outputs(&float_row(ds, i));
         let predicted = if let Fp32Model::Cnn(_) = model {
-            let mut best = 0;
-            for j in 1..values.len() {
-                if values[j] > values[best] {
-                    best = j;
-                }
-            }
-            best
+            cnn_reference::predict_class(&values)
         } else {
             // Preserve the previously measured dense reference convention.
             values
@@ -848,6 +917,14 @@ fn main() {
         (Task::Iris, _) => vec![4, 8, 8, 3],
         (Task::Mnist, Architecture::Dense) => vec![784, 128, 128, 10],
         (Task::Mnist, Architecture::Cnn) => vec![784, 2704, 676, 968, 200, 64, 10],
+        (
+            Task::Mnist,
+            Architecture::Cnn4
+            | Architecture::Cnn8
+            | Architecture::Cnn12
+            | Architecture::Cnn16
+            | Architecture::Cnn20,
+        ) => vec![784, 200, 64, 10],
     };
     let (mut integer, mut fp32) = match cfg.architecture {
         Architecture::Dense => {
@@ -856,6 +933,26 @@ fn main() {
         }
         Architecture::Cnn => {
             let (model, reference) = cnn_reference::build_models(cfg.seed);
+            (model, Fp32Model::Cnn(reference))
+        }
+        Architecture::Cnn4
+        | Architecture::Cnn8
+        | Architecture::Cnn12
+        | Architecture::Cnn16
+        | Architecture::Cnn20 => {
+            let depth = match cfg.architecture {
+                Architecture::Cnn4 => 4,
+                Architecture::Cnn8 => 8,
+                Architecture::Cnn12 => 12,
+                Architecture::Cnn16 => 16,
+                Architecture::Cnn20 => 20,
+                _ => unreachable!("only experimental CNN depths reach this branch"),
+            };
+            let (model, reference) = if cfg.treatment == Treatment::Plain {
+                cnn_reference::build_depth_models(cfg.seed, depth, cfg.adaptive)
+            } else {
+                cnn_reference::build_depth_variant(cfg.seed, depth, true, cfg.treatment)
+            };
             (model, Fp32Model::Cnn(reference))
         }
     };
@@ -909,13 +1006,20 @@ fn main() {
                                 correct += 1;
                             }
                         }
-                        let gradient: Tensor = y
-                            .iter()
-                            .zip(t.iter())
-                            .map(|(y, t)| {
-                                Tensor::from_vec(mse_grad(y.data, t.data), y.shape.to_vec())
-                            })
-                            .collect();
+                        let gradient: Tensor = if cfg.treatment.ce() {
+                            let labels: Vec<_> =
+                                ids.iter().map(|&i| data.pool.labels[i] as usize).collect();
+                            integers::nn::research::cross_entropy(&y, &labels).1
+                        } else if cfg.adaptive {
+                            integers::nn::research::mse_gradient(&y, &t)
+                        } else {
+                            y.iter()
+                                .zip(t.iter())
+                                .map(|(y, t)| {
+                                    Tensor::from_vec(mse_grad(y.data, t.data), y.shape.to_vec())
+                                })
+                                .collect()
+                        };
                         integer.backward_batch(&gradient);
                         integer.update(cfg.lr_shift);
                     }
@@ -944,6 +1048,20 @@ fn main() {
                         timed(&mut profile.update_ns, || {
                             model.update(cfg.lr_shift, ids.len())
                         });
+                    } else if cfg.treatment != Treatment::Plain {
+                        let Fp32Model::Cnn(model) = &mut fp32 else {
+                            unreachable!()
+                        };
+                        model.zero_grad();
+                        let inputs = ids.iter().map(|&i| float_row(&data.pool, i)).collect();
+                        let targets: Vec<_> =
+                            ids.iter().map(|&i| float_target(&data.pool, i)).collect();
+                        let predictions =
+                            model.accumulate_batch(inputs, &targets, cfg.treatment.ce());
+                        for (pred, &idx) in predictions.into_iter().zip(ids) {
+                            correct += usize::from(pred == data.pool.labels[idx] as usize);
+                        }
+                        model.update(cfg.lr_shift, ids.len());
                     } else {
                         fp32.zero_grad();
                         for &idx in ids {
@@ -1051,20 +1169,37 @@ fn main() {
     };
     let test_evaluation_ms = evaluation_start.elapsed().as_millis();
     let total_ms = start.elapsed().as_millis();
-    let backend = if cfg.backend == Backend::Integer {
-        "integer"
+    let (backend, scaling_policy, output_bits) = if cfg.adaptive {
+        (
+            "adaptive",
+            "adaptive_per_tensor",
+            cnn_reference::ADAPTIVE_BITS,
+        )
+    } else if cfg.backend == Backend::Integer {
+        ("integer", "fixed", OUTPUT_BITS)
     } else {
-        "fp32"
+        ("fp32", "fp32", 32)
     };
     let task = if cfg.task == Task::Iris {
         "iris"
     } else {
         "mnist"
     };
-    let architecture_kind = if cfg.architecture == Architecture::Dense {
-        "dense_mlp"
-    } else {
-        "mnist_cnn_v1"
+    let architecture_kind = match cfg.architecture {
+        Architecture::Dense => "dense_mlp",
+        Architecture::Cnn => "mnist_cnn_v1",
+        Architecture::Cnn4 => "mnist_cnn_4conv_he_v2",
+        Architecture::Cnn8 => "mnist_cnn_8conv_he_v2",
+        Architecture::Cnn12 => "mnist_cnn_12conv_he_v2",
+        Architecture::Cnn16 => "mnist_cnn_16conv_he_v2",
+        Architecture::Cnn20 => "mnist_cnn_20conv_he_v2",
+    };
+    let architecture_kind = match cfg.treatment {
+        Treatment::Plain => architecture_kind.to_string(),
+        Treatment::BatchNorm => format!("{architecture_kind}_bn"),
+        Treatment::Residual => format!("{architecture_kind}_residual"),
+        Treatment::CrossEntropy => format!("{architecture_kind}_ce"),
+        Treatment::Combined => format!("{architecture_kind}_combined"),
     };
     if let Some(correct) = test_correct {
         println!(
@@ -1093,7 +1228,7 @@ fn main() {
         format!("{:.6}", pct(n, data.test.len()))
     });
     let payload = format!(
-        "{{\n  \"schema\": 1, \"dataset\": \"{task}\", \"backend\": \"{backend}\", \"smoke\": {}, \"ci_sample\": {},\n  \"seed\": {}, \"split_seed\": {}, \"epochs\": {}, \"batch_size\": {}, \"architecture_kind\": {:?}, \"train_limit\": {}, \"validation_limit\": {},\n  \"architecture\": {:?}, \"quantization_shift\": {}, \"output_bits\": {}, \"lr_shift\": {}, \"momentum_shift\": {}, \"grad_clip_mantissa\": {},\n  \"train_size\": {}, \"validation_size\": {}, \"test_size\": {},\n  \"validation_only\": {}, \"profile_training\": {}, \"test_evaluated\": {}, \"test_correct\": {}, \"test_accuracy_pct\": {}, \"wall_ms\": {}, \"peak_rss_kb\": {}, \"dataset_loading_ms\": {}, \"model_initialization_ms\": {}, \"test_evaluation_ms\": {},\n  \"learning_curve\": [{}]\n}}\n",
+        "{{\n  \"schema\": 1, \"dataset\": \"{task}\", \"backend\": \"{backend}\", \"smoke\": {}, \"ci_sample\": {},\n  \"seed\": {}, \"split_seed\": {}, \"epochs\": {}, \"batch_size\": {}, \"architecture_kind\": {:?}, \"train_limit\": {}, \"validation_limit\": {},\n  \"architecture\": {:?}, \"quantization_shift\": {SHIFT}, \"initialization_shift\": {SHIFT}, \"scaling_policy\": \"{scaling_policy}\", \"output_bits\": {output_bits}, \"lr_shift\": {}, \"momentum_shift\": {}, \"grad_clip_mantissa\": {},\n  \"train_size\": {}, \"validation_size\": {}, \"test_size\": {},\n  \"validation_only\": {}, \"profile_training\": {}, \"test_evaluated\": {}, \"test_correct\": {}, \"test_accuracy_pct\": {}, \"wall_ms\": {}, \"peak_rss_kb\": {}, \"dataset_loading_ms\": {}, \"model_initialization_ms\": {}, \"test_evaluation_ms\": {},\n  \"learning_curve\": [{}]\n}}\n",
         cfg.smoke,
         cfg.ci_sample,
         cfg.seed,
@@ -1106,8 +1241,6 @@ fn main() {
         cfg.validation_limit
             .map_or("null".to_string(), |n| n.to_string()),
         dims,
-        SHIFT,
-        OUTPUT_BITS,
         cfg.lr_shift,
         MOM_SHIFT,
         GRAD_CLIP,
