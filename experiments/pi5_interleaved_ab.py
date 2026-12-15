@@ -359,6 +359,11 @@ def analyze(root):
                 protocol_key = {k: r.get(k) for k in SAME_ACROSS_SEEDS
                                 if k not in ("git_commit_sha", "image_reference",
                                              "indexed_job_seeds", "job_completion_index")}
+                # Historical images recorded initialization only as quantization_shift.
+                # Normalize here, not in the single-image seed sweep.
+                protocol_key["initialization_shift"] = r.get(
+                    "initialization_shift", r.get("quantization_shift")
+                )
                 protocol_key.update({k: r["machine"].get(k) for k in MACHINE_FIELDS})
                 if ref is None:
                     ref = protocol_key

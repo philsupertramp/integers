@@ -158,6 +158,22 @@ class InterleavedTests(unittest.TestCase):
             self.assertEqual(result["validation_change_pp"]["mean"], 0)
             self.assertTrue((root / "comparison.md").exists())
 
+    def test_legacy_baseline_and_current_candidate_share_initialization(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "experiment"
+            plan = populated(root)
+            for trial in plan["trials"]:
+                if trial["arm"] == "A":
+                    path = ab.trial_path(root, trial) / f"seed-{trial['seed']}.json"
+                    report = json.loads(path.read_text())
+                    for run in report["runs"]:
+                        del run["initialization_shift"], run["scaling_policy"]
+                        run["output_bits"] = 31
+                    write_report(path, report)
+            result = ab.analyze(root)
+            self.assertEqual(result["trials"], 20)
+            self.assertEqual(result["gate"]["status"], "pass")
+
     def test_actual_execution_order_and_unique_pods_are_checked(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "experiment"
