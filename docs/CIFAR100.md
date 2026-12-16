@@ -244,6 +244,16 @@ For the full schedule replace `5 step200` with `200 step200`. For a matched
 constant-rate comparison use `200 4`. Measure fine-label top-1 on the
 5,000 validation images before selecting a recipe for official testing.
 
+**Compute-budget update (2026-12-16):** A paired 5-epoch run on the laptop
+was stopped during its first training epoch, after both backends reported
+the same initialization validation result (53/5,000, 1.06%). It produced
+no trained-epoch accuracy, loss, or runtime comparison and accessed no
+official test data. A larger run is not justified until we have a measured
+per-epoch benchmark and resumable checkpoints. Next work should profile
+the convolution and batch pipeline, then compare any optimization against
+the exact integer/reference fixtures before scheduling one short validation
+run. Do not extrapolate the compact-model timing to ResNet-20.
+
 ### Compact model checks
 
 Both Rust backends use the same decoded initial parameters, augmentation,
