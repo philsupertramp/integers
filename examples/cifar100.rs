@@ -16,6 +16,11 @@ use integers::{Dyadic, Tensor, argmax};
 
 #[path = "cifar100/fp32.rs"]
 mod fp32;
+// This runner uses only the CIFAR arms of the shared CNN oracle.
+#[allow(dead_code)]
+#[path = "../experiments/cnn_reference.rs"]
+mod cnn_reference;
+use cnn_reference::CifarArchitecture;
 
 const SIDE: usize = 32;
 const PLANE: usize = SIDE * SIDE;
@@ -60,21 +65,53 @@ const WIDER: Recipe = Recipe {
     evaluation: "mirror",
 };
 
+const SPATIAL: Recipe = Recipe {
+    seed: 7477,
+    epochs: 15,
+    width: 12,
+    augmentation: "crop",
+    activation: "batch-norm",
+    evaluation: "single",
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputKind {
+    Features,
+    Pixels,
+}
+
+impl InputKind {
+    fn append(self, pixels: &[u8], output: &mut Vec<Dyadic>) {
+        match self {
+            Self::Features => extract_features(pixels, output),
+            Self::Pixels => {
+                output.extend(pixels.iter().map(|&v| Dyadic::new(i32::from(v) - 128, 7)))
+            }
+        }
+    }
+}
+
 struct Dataset {
     features: Vec<Dyadic>,
     labels: Vec<usize>,
     pixels: Vec<u8>,
+    input: InputKind,
 }
 
 impl Dataset {
-    fn load(path: &Path, rows_per_class: usize, keep_pixels: bool) -> io::Result<Self> {
+    fn load(path: &Path, rows_per_class: usize, input: InputKind, crop: bool) -> io::Result<Self> {
         let rows = rows_per_class * CLASSES;
         let mut file = BufReader::new(File::open(path)?);
         let mut data = Self {
-            features: Vec::with_capacity(rows * FEATURES),
+            features: Vec::new(),
             labels: Vec::with_capacity(rows),
             pixels: Vec::new(),
+            input,
         };
+        if input == InputKind::Features {
+            data.features.reserve_exact(rows * FEATURES);
+        }
+        let keep_pixels = crop || input == InputKind::Pixels;
         if keep_pixels {
             data.pixels.reserve_exact(rows * 3 * PLANE);
         }
@@ -88,7 +125,9 @@ impl Dataset {
             })?;
             *count += 1;
             data.labels.push(label);
-            extract_features(&record[2..], &mut data.features);
+            if input == InputKind::Features {
+                extract_features(&record[2..], &mut data.features);
+            }
             if keep_pixels {
                 data.pixels.extend_from_slice(&record[2..]);
             }
@@ -221,44 +260,50 @@ fn split(labels: &[usize], train_per_class: usize) -> (Vec<usize>, Vec<usize>) {
 
 enum Augmentation {
     Plain,
+    Mirror,
     Flip(XorShift64),
     Crop(XorShift64),
 }
 
 fn inputs(data: &Dataset, rows: &[usize], augmentation: &mut Augmentation) -> Tensor {
-    let mut features = Vec::with_capacity(rows.len() * FEATURES);
+    let shape = match data.input {
+        InputKind::Features => vec![rows.len(), FEATURES],
+        InputKind::Pixels => vec![rows.len(), 3, SIDE, SIDE],
+    };
+    let mut features = Vec::with_capacity(shape.iter().product());
     for &row in rows {
-        match augmentation {
-            Augmentation::Plain => features.extend_from_slice(data.features(row)),
-            Augmentation::Flip(rng) => {
-                if rng.gen_range(2) == 1 {
-                    flip_features(data.features(row), &mut features);
-                } else {
-                    features.extend_from_slice(data.features(row));
-                }
-            }
+        let (top, left, flip) = match augmentation {
+            Augmentation::Plain => (0, 0, false),
+            Augmentation::Mirror => (0, 0, true),
+            Augmentation::Flip(rng) => (0, 0, rng.gen_range(2) == 1),
             Augmentation::Crop(rng) => {
-                let mut cropped = [0; 3 * PLANE];
                 let top = rng.gen_range(9) as i32 - 4;
                 let left = rng.gen_range(9) as i32 - 4;
-                reflected_crop(
-                    data.pixels(row),
-                    &mut cropped,
-                    top,
-                    left,
-                    rng.gen_range(2) == 1,
-                );
-                extract_features(&cropped, &mut features);
+                (top, left, rng.gen_range(2) == 1)
             }
+        };
+        if top == 0 && left == 0 && data.input == InputKind::Features {
+            if flip {
+                flip_features(data.features(row), &mut features);
+            } else {
+                features.extend_from_slice(data.features(row));
+            }
+        } else if top == 0 && left == 0 && !flip {
+            data.input.append(data.pixels(row), &mut features);
+        } else {
+            let mut cropped = [0; 3 * PLANE];
+            reflected_crop(data.pixels(row), &mut cropped, top, left, flip);
+            data.input.append(&cropped, &mut features);
         }
     }
-    Tensor::from_vec(features, vec![rows.len(), FEATURES])
+    Tensor::from_vec(features, shape)
 }
 
 enum Backend {
     Integer(Sequential),
     Adaptive(Sequential),
     Fp32(Box<fp32::Reference>),
+    Fp32Spatial(cnn_reference::CnnFp32),
 }
 
 fn blended_class(first: &[Dyadic], second: &[Dyadic]) -> usize {
@@ -330,6 +375,7 @@ impl Backend {
                 }
             }
             Self::Fp32(model) => model.predict(inputs, mirrored),
+            Self::Fp32Spatial(model) => model.cifar_predictions(inputs, mirrored),
         }
     }
 
@@ -338,6 +384,7 @@ impl Backend {
             Self::Integer(model) => (model, true),
             Self::Adaptive(model) => (model, false),
             Self::Fp32(model) => return model.train(inputs, labels, lr_shift),
+            Self::Fp32Spatial(model) => return model.train_cifar_batch(inputs, labels, lr_shift),
         };
         model.set_training(true);
         model.zero_grad();
@@ -368,13 +415,7 @@ fn evaluate(model: &mut Backend, data: &Dataset, rows: &[usize], split: &str, mi
     with_rng_seed(0x0caf_e100, || {
         for batch in rows.chunks(BATCH) {
             let original = inputs(data, batch, &mut Augmentation::Plain);
-            let mirrored = mirror.then(|| {
-                let mut flipped = Vec::with_capacity(batch.len() * FEATURES);
-                for &row in batch {
-                    flip_features(data.features(row), &mut flipped);
-                }
-                Tensor::from_vec(flipped, vec![batch.len(), FEATURES])
-            });
+            let mirrored = mirror.then(|| inputs(data, batch, &mut Augmentation::Mirror));
             for (row, prediction) in batch
                 .iter()
                 .zip(model.predict(&original, mirrored.as_ref()))
@@ -394,28 +435,50 @@ fn evaluate(model: &mut Backend, data: &Dataset, rows: &[usize], split: &str, mi
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    let (architecture, args) = match args.as_slice() {
+        [option, architecture, trailing @ ..] if option == "--architecture" => {
+            (architecture.as_str(), trailing)
+        }
+        _ => ("mlp", args.as_slice()),
+    };
     if args.is_empty() || args.len() > 11 {
         return Err(
-            "usage: cifar100 TRAIN.bin [TEST.bin|-] [SEED] [EPOCHS] [LR_SHIFT] [TRAIN_PER_CLASS] [integer|adaptive|fp32] [WIDTH] [plain|flip|crop] [relu|layer-norm] [single|mirror]"
+            "usage: cifar100 [--architecture mlp|residual|residual-deep|bottleneck|plain-spatial] TRAIN.bin [TEST.bin|-] [SEED] [EPOCHS] [LR_SHIFT] [TRAIN_PER_CLASS] [integer|adaptive|fp32] [WIDTH] [plain|flip|crop] [relu|layer-norm|batch-norm] [single|mirror]"
                 .into(),
         );
     }
     let backend = args.get(6).map_or("adaptive", String::as_str);
-    let recipe = if backend == "integer" { CONTROL } else { WIDER };
+    let spatial = match architecture {
+        "mlp" => None,
+        "residual" => Some(CifarArchitecture::Residual),
+        "residual-deep" => Some(CifarArchitecture::DeepResidual),
+        "bottleneck" => Some(CifarArchitecture::Bottleneck),
+        "plain-spatial" => Some(CifarArchitecture::Plain),
+        _ => return Err("unknown CIFAR-100 architecture".into()),
+    };
+    let recipe = match (spatial, backend) {
+        (Some(_), "adaptive" | "fp32") => SPATIAL,
+        (Some(_), _) => {
+            return Err("spatial architectures require the adaptive or fp32 backend".into());
+        }
+        (None, "integer") => CONTROL,
+        (None, _) => WIDER,
+    };
     let seed: u64 = args.get(2).map_or(Ok(recipe.seed), |arg| arg.parse())?;
     let epochs: usize = args.get(3).map_or(Ok(recipe.epochs), |arg| arg.parse())?;
     let lr_shift: u32 = args.get(4).map_or(Ok(LR_SHIFT), |arg| arg.parse())?;
     let train_per_class: usize = args.get(5).map_or(Ok(450), |arg| arg.parse())?;
     let width: usize = args.get(7).map_or(Ok(recipe.width), |arg| arg.parse())?;
     let augmentation = args.get(8).map_or(recipe.augmentation, String::as_str);
+    let max_width = if spatial.is_some() { 32 } else { 1024 };
     if seed == 0
         || epochs == 0
         || lr_shift > 16
         || !(1..=450).contains(&train_per_class)
-        || !(1..=1024).contains(&width)
+        || !(1..=max_width).contains(&width)
     {
         return Err(
-            "require nonzero seed and epochs, LR_SHIFT <= 16, TRAIN_PER_CLASS in 1..=450, and WIDTH in 1..=1024".into(),
+            format!("require nonzero seed and epochs, LR_SHIFT <= 16, TRAIN_PER_CLASS in 1..=450, and WIDTH in 1..={max_width}").into(),
         );
     }
     let mut transform = match augmentation {
@@ -425,10 +488,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("augmentation must be plain, flip, or crop".into()),
     };
     let activation = args.get(9).map_or(recipe.activation, String::as_str);
-    let layer_norm = match activation {
-        "relu" => false,
-        "layer-norm" => true,
-        _ => return Err("activation must be relu or layer-norm".into()),
+    let layer_norm = match (spatial, activation) {
+        (None, "relu") | (Some(_), "batch-norm") => false,
+        (None, "layer-norm") => true,
+        _ => {
+            return Err(
+                "use relu/layer-norm for mlp and batch-norm for spatial architectures".into(),
+            );
+        }
     };
     let evaluation = args.get(10).map_or(recipe.evaluation, String::as_str);
     let mirror = match evaluation {
@@ -438,16 +505,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let start = Instant::now();
     seed_rng(seed);
-    let mut model = Backend::new(backend, width, layer_norm)?;
+    let (mut model, input) = if let Some(architecture) = spatial {
+        let (integer, fp32) = cnn_reference::build_cifar_spatial(width, architecture);
+        let model = if backend == "fp32" {
+            Backend::Fp32Spatial(fp32)
+        } else {
+            Backend::Adaptive(integer)
+        };
+        (model, InputKind::Pixels)
+    } else {
+        (
+            Backend::new(backend, width, layer_norm)?,
+            InputKind::Features,
+        )
+    };
     let train = Dataset::load(
         Path::new(&args[0]),
         500,
+        input,
         matches!(transform, Augmentation::Crop(_)),
     )?;
     let (mut order, validation) = split(&train.labels, train_per_class);
     let mut shuffle_rng = XorShift64::new(seed.rotate_left(32));
     println!(
-        "backend={backend} width={width} augmentation={augmentation} activation={activation} evaluation={evaluation} seed={seed} epochs={epochs} lr=2^-{lr_shift} batch={BATCH} train={} validation={}",
+        "architecture={architecture} backend={backend} width={width} augmentation={augmentation} activation={activation} evaluation={evaluation} seed={seed} epochs={epochs} lr=2^-{lr_shift} batch={BATCH} train={} validation={}",
         order.len(),
         validation.len()
     );
@@ -474,7 +555,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     drop(train);
     if let Some(path) = args.get(1).filter(|arg| arg.as_str() != "-") {
-        let test = Dataset::load(Path::new(path), 100, false)?;
+        let test = Dataset::load(Path::new(path), 100, input, false)?;
         evaluate(
             &mut model,
             &test,

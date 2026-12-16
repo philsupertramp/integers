@@ -177,3 +177,73 @@ runs took 1,784–1,788 seconds and used about 280 MiB peak process RSS. The
 FP32 runs took about 229 seconds and used about 274 MiB. Runs were concurrent,
 with adaptive pinned to performance cores and FP32 pinned to efficiency cores.
 These are observed run times on this host rather than a controlled speed ratio.
+
+## ResNet-style spatial models
+
+The spatial presets train directly on 32×32 planar RGB pixels, represented
+exactly as `(pixel − 128) / 128`. They use a 3×3 convolutional stem, then
+three stages with widths `W`, `2W`, `4W`. Max pooling and 1×1 transitions
+change size between stages; the shortcuts are identities within a stage.
+The branch uses adaptive spatial `Affine`, integer `Norm::batch`, ReLU,
+and logits cross-entropy, with no Cargo feature gates.
+
+| `--architecture` | Block used in each stage |
+| --- | --- |
+| `residual` | One residual block with two padded 3×3 convolutions |
+| `residual-deep` | Two of those residual blocks |
+| `bottleneck` | One residual block with 1×1 reduction, 3×3 convolution at half width, and 1×1 expansion |
+| `plain-spatial` | The `residual` layers with the shortcut additions removed |
+
+Use the leading model selector before the dataset path. The default spatial
+settings are width 12, 15 epochs, constant `2^-4`, crop/flip, BatchNorm,
+and single-view evaluation. `--architecture mlp` selects the original dense
+control. To repeat the short paired Rust run:
+
+```sh
+cargo build --locked --release --example cifar100
+for arch in residual plain-spatial; do
+  for backend in adaptive fp32; do
+    target/release/examples/cifar100 --architecture "$arch" /path/to/train.bin - \
+      7477 3 4 12 "$backend" 12 crop batch-norm single
+  done
+done
+```
+
+Both Rust backends use the same decoded initial parameters, augmentation,
+ordering, and minibatches. Seed 7477, 1,200 training images (12 per class),
+and all 5,000 validation images, at epoch 3:
+
+| Model | Adaptive integer | Matched scalar FP32 |
+| --- | ---: | ---: |
+| `residual` | 284/5,000 (5.68%) | 236/5,000 (4.72%) |
+| `plain-spatial` | 288/5,000 (5.76%) | 265/5,000 (5.30%) |
+
+These are early-learning checks, not a basis for ranking the architectures
+or claiming integer superiority. The release runs used Rust 1.95.0 and
+the i9-13900HX x86_64 host above. The adaptive residual run took 162 s end
+to end and peaked at about 227 MiB RSS under concurrent execution.
+
+### Full-training FP32 architecture screen
+
+A separate PyTorch 2.10.0/CUDA 12.8 reference on an RTX 4070 Laptop GPU used
+the same 45,000/5,000 split, full-sized RGB, padded in-block convolutions,
+single-view evaluation, crop/flip, SGD with batch 128, momentum 0.5 and
+constant `2^-4`. It used native FP32 initialization and BatchNorm, so it
+is a topology screen, not the matched Rust arithmetic comparison above.
+
+| Topology | Width | Seed | Epochs | Validation |
+| --- | ---: | ---: | ---: | ---: |
+| Residual | 8 | 7477 | 15 | 38.06% |
+| Residual | 12 | 7477 | 15 | 42.40% |
+| Plain, matched width | 12 | 7477 | 15 | 39.56% |
+| Deep residual | 8 | 7477 | 15 | 36.74% |
+| Residual | 12 | 2027 | 25 | 45.00% |
+| Residual | 16 | 2027 | 25 | 49.60% |
+| Bottleneck | 16 | 2027 | 25 | 44.52% |
+
+The full-training FP32 screen favors the wider basic residual model at
+these settings. At width 16 the bottleneck uses about 1.13 million forward
+convolution/affine multiply-accumulates per image versus 3.27 million for the
+basic residual model. That is an operation count, not a measured runtime
+speedup. The narrow deep variant did not beat the single-block model.
+Neither screen accessed the official test partition.

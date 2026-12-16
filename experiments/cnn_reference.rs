@@ -1,4 +1,4 @@
-//! Independent scalar FP32 counterpart of the fixed MNIST CNN.
+//! Independent scalar FP32 counterparts of the integer CNN experiments.
 //! No dyadic forward/backward/update helpers are called. Only initialization
 //! copies decoded integer parameters, before either backend begins training.
 use integers::dyadic::Dyadic;
@@ -27,6 +27,7 @@ struct Parameters {
     grad_bias: Vec<f32>,
     velocity_weights: Vec<f32>,
     velocity_bias: Vec<f32>,
+    max_grad: f32,
 }
 impl Parameters {
     fn new(weights: &[Dyadic], bias: &[Dyadic]) -> Self {
@@ -37,6 +38,7 @@ impl Parameters {
             grad_bias: vec![0.0; bias.len()],
             velocity_weights: vec![0.0; weights.len()],
             velocity_bias: vec![0.0; bias.len()],
+            max_grad: GRAD_CLIP as f32 * 2f32.powi(-(SHIFT as i32)),
             weights,
             bias,
         }
@@ -135,7 +137,7 @@ impl Convolution {
             "FP32 conv gradient shape"
         );
         let mut dx = vec![0.0; input.len()];
-        let max_grad = GRAD_CLIP as f32 * 2f32.powi(-(SHIFT as i32));
+        let max_grad = self.params.max_grad;
         for oc in 0..self.cout {
             for oh in 0..self.out_h() {
                 for ow in 0..self.out_w() {
@@ -184,7 +186,7 @@ impl Dense {
     fn backward(&mut self, input: &[f32], grad: &[f32]) -> Vec<f32> {
         assert_eq!(grad.len(), self.output, "FP32 dense gradient shape");
         let mut dx = vec![0.0; self.input];
-        let max_grad = GRAD_CLIP as f32 * 2f32.powi(-(SHIFT as i32));
+        let max_grad = self.params.max_grad;
         for (j, &grad_j) in grad.iter().enumerate().take(self.output) {
             let g = grad_j.clamp(-max_grad, max_grad);
             self.params.grad_bias[j] += g;
@@ -291,6 +293,13 @@ impl Treatment {
 }
 
 type Rows = Vec<Vec<f32>>;
+
+fn decode_batch(batch: &Tensor) -> Rows {
+    batch
+        .iter()
+        .map(|row| row.data.iter().copied().map(decode).collect())
+        .collect()
+}
 
 pub fn predict_class(scores: &[f32]) -> usize {
     // Match integer argmax: the last maximum wins a tie.
@@ -405,6 +414,74 @@ fn add_skip(rows: &mut Rows, skip: Rows) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Pad2D {
+    channels: usize,
+    side: usize,
+}
+
+impl Pad2D {
+    fn embed<T: Copy>(self, input: &[T], zero: T) -> Vec<T> {
+        let padded = self.side + 2;
+        assert_eq!(input.len(), self.channels * self.side * self.side);
+        let mut output = vec![zero; self.channels * padded * padded];
+        for (src, dst) in input
+            .chunks_exact(self.side * self.side)
+            .zip(output.chunks_exact_mut(padded * padded))
+        {
+            for (row, inner) in src
+                .chunks_exact(self.side)
+                .zip(dst.chunks_exact_mut(padded).skip(1))
+            {
+                inner[1..padded - 1].copy_from_slice(row);
+            }
+        }
+        output
+    }
+
+    fn crop<T: Copy>(self, grad: &[T]) -> Vec<T> {
+        let padded = self.side + 2;
+        assert_eq!(grad.len(), self.channels * padded * padded);
+        let mut output = Vec::with_capacity(self.channels * self.side * self.side);
+        for channel in grad.chunks_exact(padded * padded) {
+            for row in channel.chunks_exact(padded).skip(1).take(self.side) {
+                output.extend_from_slice(&row[1..padded - 1]);
+            }
+        }
+        output
+    }
+}
+
+impl Module for Pad2D {
+    fn training_arithmetic(&self) -> TrainingArithmetic {
+        TrainingArithmetic::IntegerOnly
+    }
+
+    fn name(&self) -> &'static str {
+        "ZeroPad2D"
+    }
+
+    fn forward(&mut self, input: &TensorView) -> Tensor {
+        assert_eq!(input.shape, [self.channels, self.side, self.side]);
+        let padded = self.side + 2;
+        Tensor::from_vec(
+            self.embed(input.data, Dyadic::new(0, 0)),
+            vec![self.channels, padded, padded],
+        )
+    }
+
+    fn backward(&mut self, grad: &TensorView) -> Tensor {
+        assert_eq!(grad.shape, [self.channels, self.side + 2, self.side + 2]);
+        Tensor::from_vec(
+            self.crop(grad.data),
+            vec![self.channels, self.side, self.side],
+        )
+    }
+
+    fn update(&mut self, _: u32) {}
+    fn zero_grad(&mut self) {}
+}
+
 enum Op {
     BeginSkip,
     EndSkip,
@@ -412,21 +489,64 @@ enum Op {
     Conv(Convolution),
     Relu,
     Pool(Pool),
+    Pad(Pad2D),
     Flatten,
     Linear(Dense),
 }
 pub struct CnnFp32 {
     ops: Vec<Op>,
     inputs: Vec<Rows>,
+    input_features: usize,
+    classes: usize,
 }
 impl CnnFp32 {
+    pub fn cifar_predictions(&mut self, input: &Tensor, mirrored: Option<&Tensor>) -> Vec<usize> {
+        let mut logits = self.forward_rows(decode_batch(input), false);
+        if let Some(mirrored) = mirrored {
+            let reflected = self.forward_rows(decode_batch(mirrored), false);
+            add_skip(&mut logits, reflected);
+        }
+        logits.iter().map(|row| predict_class(row)).collect()
+    }
+
+    pub fn train_cifar_batch(
+        &mut self,
+        input: &Tensor,
+        labels: &[usize],
+        lr_shift: u32,
+    ) -> (usize, f64) {
+        assert_eq!(input.shape[0], labels.len());
+        self.zero_grad();
+        let logits = self.forward_rows(decode_batch(input), true);
+        let mut correct = 0;
+        let mut loss = 0.0;
+        let targets = logits
+            .iter()
+            .zip(labels)
+            .map(|(scores, &label)| {
+                let pred = predict_class(scores);
+                correct += usize::from(pred == label);
+                let max = scores[pred];
+                let normalizer: f32 = scores.iter().map(|x| (x - max).exp()).sum();
+                loss += f64::from(max - scores[label] + normalizer.ln());
+                let mut target = vec![0.0; self.classes];
+                target[label] = 1.0;
+                target
+            })
+            .collect::<Vec<_>>();
+        assert!(loss.is_finite(), "FP32 cross-entropy became nonfinite");
+        self.backward_rows(&logits, &targets, true);
+        self.update(lr_shift, labels.len());
+        (correct, loss)
+    }
+
     pub fn forward(&mut self, input: &[f32]) -> Vec<f32> {
-        assert_eq!(input.len(), 784, "MNIST CNN expects a 28x28 input");
         self.forward_rows(vec![input.to_vec()], false)
             .pop()
             .unwrap()
     }
     fn forward_rows(&mut self, mut current: Rows, training: bool) -> Rows {
+        assert!(current.iter().all(|row| row.len() == self.input_features));
         self.inputs.clear();
         let mut skip = None;
         for op in &mut self.ops {
@@ -452,6 +572,11 @@ impl CnnFp32 {
                         *x = layer.forward(x)
                     }
                 }
+                Op::Pad(layer) => {
+                    for x in &mut current {
+                        *x = layer.embed(x, 0.0);
+                    }
+                }
                 Op::Flatten => {}
                 Op::Linear(layer) => {
                     for x in &mut current {
@@ -460,11 +585,11 @@ impl CnnFp32 {
                 }
             }
         }
-        assert!(current.iter().all(|row| row.len() == 10));
+        assert!(current.iter().all(|row| row.len() == self.classes));
         current
     }
     pub fn accumulate(&mut self, input: &[f32], target: &[f32]) -> usize {
-        assert_eq!(target.len(), 10, "MNIST one-hot target");
+        assert_eq!(target.len(), self.classes, "one-hot target shape");
         self.accumulate_batch(vec![input.to_vec()], &[target.to_vec()], false)[0]
     }
     pub fn accumulate_batch(&mut self, x: Rows, targets: &[Vec<f32>], ce: bool) -> Vec<usize> {
@@ -525,13 +650,14 @@ impl CnnFp32 {
                                 }
                                 *g = layer.backward(g);
                             }
+                            Op::Pad(layer) => *g = layer.crop(g),
                             _ => unreachable!(),
                         }
                     }
                 }
             }
         }
-        assert!(grad.iter().all(|row| row.len() == 784));
+        assert!(grad.iter().all(|row| row.len() == self.input_features));
         (predictions, grad)
     }
     pub fn zero_grad(&mut self) {
@@ -623,6 +749,8 @@ pub fn build_models(seed: u64) -> (Sequential, CnnFp32) {
         CnnFp32 {
             ops,
             inputs: Vec::new(),
+            input_features: 784,
+            classes: 10,
         },
     )
 }
@@ -878,6 +1006,164 @@ pub fn build_depth_variant(
         CnnFp32 {
             ops,
             inputs: Vec::new(),
+            input_features: 784,
+            classes: 10,
+        },
+    )
+}
+
+// The original MaxPool2D API returns flattened rows. Restore the known
+// spatial layout on both paths without changing its public shape contract.
+struct SpatialPool(MaxPool2D);
+
+impl SpatialPool {
+    fn restore(&self, mut output: Tensor, batch: Option<usize>, side: usize) -> Tensor {
+        output.shape.clear();
+        output.shape.extend(batch);
+        output.shape.extend([self.0.channels, side, side]);
+        output
+    }
+}
+
+impl Module for SpatialPool {
+    fn training_arithmetic(&self) -> TrainingArithmetic {
+        TrainingArithmetic::IntegerOnly
+    }
+
+    fn name(&self) -> &'static str {
+        "SpatialMaxPool2D"
+    }
+
+    fn forward(&mut self, input: &TensorView) -> Tensor {
+        let result = self.0.forward(input);
+        self.restore(result, None, self.0.in_h / 2)
+    }
+
+    fn forward_batch(&mut self, input: &Tensor) -> Tensor {
+        let result = self.0.forward_batch(input);
+        self.restore(result, Some(input.shape[0]), self.0.in_h / 2)
+    }
+
+    fn backward(&mut self, grad: &TensorView) -> Tensor {
+        let result = self.0.backward(grad);
+        self.restore(result, None, self.0.in_h)
+    }
+
+    fn backward_batch(&mut self, grad: &Tensor) -> Tensor {
+        let result = self.0.backward_batch(grad);
+        self.restore(result, Some(grad.shape[0]), self.0.in_h)
+    }
+
+    fn update(&mut self, _: u32) {}
+    fn zero_grad(&mut self) {}
+}
+
+fn cifar_conv(
+    net: &mut Sequential,
+    ops: &mut Vec<Op>,
+    cin: usize,
+    cout: usize,
+    side: usize,
+    kernel: usize,
+    padded: bool,
+) -> usize {
+    if padded {
+        let pad = Pad2D {
+            channels: cin,
+            side,
+        };
+        net.add(pad);
+        ops.push(Op::Pad(pad));
+    }
+    let input_side = side + if padded { 2 } else { 0 };
+    let mut conv = Conv2D::new(
+        cin, cout, kernel, kernel, input_side, input_side, 12, 12, 32,
+    );
+    scale_relu_initial_weights(&mut conv.kernels.data);
+    let mut reference = Convolution::from_integer(&conv);
+    reference.params.max_grad = f32::INFINITY;
+    ops.push(Op::Conv(reference));
+    ops.push(Op::Norm(BatchNorm::new(cout)));
+    conv.kernels.shape = vec![cout, cin, kernel, kernel];
+    net.add(Affine::conv2d(conv.kernels, conv.biases, Precision::Adaptive(32)).with_momentum(1, 1));
+    net.add(Norm::batch(cout));
+    input_side - kernel + 1
+}
+
+fn add_relu(net: &mut Sequential, ops: &mut Vec<Op>) {
+    net.add(ReLU::new());
+    ops.push(Op::Relu);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CifarArchitecture {
+    Residual,
+    DeepResidual,
+    Bottleneck,
+    Plain,
+}
+
+/// CIFAR models with independently implemented FP32 and adaptive integer math.
+/// The plain control has the same layers and parameters but no shortcut sums.
+pub fn build_cifar_spatial(width: usize, architecture: CifarArchitecture) -> (Sequential, CnnFp32) {
+    let mut net = Sequential::new();
+    let mut ops = Vec::new();
+    let mut side = 32;
+    let mut cin = 3;
+    let blocks = if architecture == CifarArchitecture::DeepResidual {
+        2
+    } else {
+        1
+    };
+    let residual = architecture != CifarArchitecture::Plain;
+    for stage in 0..3 {
+        let cout = width << stage;
+        let kernel = if stage == 0 { 3 } else { 1 };
+        side = cifar_conv(&mut net, &mut ops, cin, cout, side, kernel, false);
+        add_relu(&mut net, &mut ops);
+        net.add(SpatialPool(MaxPool2D::new(cout, side, side, 2, 2)));
+        ops.push(Op::Pool(Pool::new(cout, side, side, 2, 2)));
+        side /= 2;
+        for _ in 0..blocks {
+            let mut branch = Sequential::new();
+            let body = if residual {
+                ops.push(Op::BeginSkip);
+                &mut branch
+            } else {
+                &mut net
+            };
+            if architecture == CifarArchitecture::Bottleneck {
+                let inner = (cout / 2).max(1);
+                cifar_conv(body, &mut ops, cout, inner, side, 1, false);
+                add_relu(body, &mut ops);
+                cifar_conv(body, &mut ops, inner, inner, side, 3, true);
+                add_relu(body, &mut ops);
+                cifar_conv(body, &mut ops, inner, cout, side, 1, false);
+            } else {
+                cifar_conv(body, &mut ops, cout, cout, side, 3, true);
+                add_relu(body, &mut ops);
+                cifar_conv(body, &mut ops, cout, cout, side, 3, true);
+            }
+            if residual {
+                net.add(Residual::new(branch));
+                ops.push(Op::EndSkip);
+            }
+            add_relu(&mut net, &mut ops);
+        }
+        cin = cout;
+    }
+    let head = Linear::new(cin * side * side, 100, 12, 12, 32);
+    let mut reference = Dense::from_integer(&head);
+    reference.params.max_grad = f32::INFINITY;
+    ops.push(Op::Linear(reference));
+    net.add(Affine::linear(head.weights, head.biases, Precision::Adaptive(32)).with_momentum(1, 1));
+    (
+        net,
+        CnnFp32 {
+            ops,
+            inputs: Vec::new(),
+            input_features: 3 * 32 * 32,
+            classes: 100,
         },
     )
 }
@@ -885,6 +1171,92 @@ pub fn build_depth_variant(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn padding_has_zero_border_and_crops_its_backward_gradient() {
+        let mut pad = Pad2D {
+            channels: 1,
+            side: 2,
+        };
+        let input = [
+            Dyadic::new(7, 3),
+            Dyadic::new(-8, 1),
+            Dyadic::new(3, 5),
+            Dyadic::new(-1, 0),
+        ];
+        let tensor = Tensor::from_vec(input.to_vec(), vec![1, 2, 2]);
+        let padded = pad.forward(&tensor.view());
+        let mut expected = [Dyadic::new(0, 0); 16];
+        for (index, value) in [5, 6, 9, 10].into_iter().zip(input) {
+            expected[index] = value;
+        }
+        assert_eq!(padded.shape, [1, 4, 4]);
+        assert_eq!(padded.data, expected);
+
+        let gradient = Tensor::from_vec(
+            (0..16).map(|i| Dyadic::new(i - 8, i as u32)).collect(),
+            vec![1, 4, 4],
+        );
+        let observed = pad.backward(&gradient.view());
+        assert_eq!(observed.shape, tensor.shape);
+        assert_eq!(observed.data, [5, 6, 9, 10].map(|i| gradient.data[i]));
+    }
+
+    #[test]
+    fn cifar_spatial_pair_passes_logits_and_training_with_partial_batch() {
+        for architecture in [
+            CifarArchitecture::Residual,
+            CifarArchitecture::Plain,
+            CifarArchitecture::DeepResidual,
+            CifarArchitecture::Bottleneck,
+        ] {
+            seed_rng(7477);
+            let (mut integer, mut fp32) = build_cifar_spatial(2, architecture);
+            let mut pixels = integers::rng::XorShift64::new(0x9977_3355);
+            let input = Tensor::from_vec(
+                (0..2 * 3 * 32 * 32)
+                    .map(|_| Dyadic::new(pixels.gen_range(256) as i32 - 128, 7))
+                    .collect(),
+                vec![2, 3, 32, 32],
+            );
+            integer.set_training(false);
+            let logits = integer.forward_batch(&input);
+            let reference = fp32.forward_rows(decode_batch(&input), false);
+            assert_eq!(logits.shape, [2, 100]);
+            for (row, expected) in logits.iter().zip(reference) {
+                for (value, wanted) in row.data.iter().zip(expected) {
+                    assert!((decode(*value) - wanted).abs() < 0.002);
+                }
+            }
+
+            integer.set_training(true);
+            integer.zero_grad();
+            let scores = integer.forward_batch(&input);
+            let (loss, gradient) = integers::nn::research::cross_entropy(&scores, &[37, 94]);
+            integer.backward_batch(&gradient);
+            integer.update(4);
+            let (_, reference_loss) = fp32.train_cifar_batch(&input, &[37, 94], 4);
+            let integer_loss = loss.data.iter().map(|d| d.to_f64()).sum::<f64>();
+            assert!((integer_loss - reference_loss).abs() < 0.002);
+            assert_eq!(fp32.nonfinite_parameters(), 0);
+
+            integer.set_training(false);
+            let after = integer.forward_batch(&input);
+            assert_ne!(after.data, logits.data);
+            let reference = fp32.forward_rows(decode_batch(&input), false);
+            let max_error = after
+                .data
+                .iter()
+                .copied()
+                .map(decode)
+                .zip(reference.into_iter().flatten())
+                .map(|(value, wanted)| (value - wanted).abs())
+                .fold(0.0, f32::max);
+            // Fixture tolerance after stochastic Q12 updates and normalization;
+            // the unchanged-parameter forward check above is tighter.
+            assert!(max_error < 0.04, "{architecture:?}: {max_error}");
+        }
+    }
     #[test]
     fn fp32_and_integer_predictions_agree_on_ties() {
         for (scores, expected) in [([0, 0, 0, 0], 3), ([2, 1, 2, 0], 2)] {
