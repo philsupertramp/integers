@@ -453,6 +453,16 @@ impl Pad2D {
 }
 
 impl Module for Pad2D {
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        if state.is_empty() {
+            Ok(())
+        } else {
+            Err("padding checkpoint must be empty".into())
+        }
+    }
     fn training_arithmetic(&self) -> TrainingArithmetic {
         TrainingArithmetic::IntegerOnly
     }
@@ -485,6 +495,16 @@ impl Module for Pad2D {
 // Sampling before BatchNorm implements stride two on the preceding convolution.
 struct Stride2(usize);
 impl Module for Stride2 {
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        if state.is_empty() {
+            Ok(())
+        } else {
+            Err("stride checkpoint must be empty".into())
+        }
+    }
     fn training_arithmetic(&self) -> TrainingArithmetic {
         TrainingArithmetic::IntegerOnly
     }
@@ -534,6 +554,16 @@ impl GlobalMean8 {
     }
 }
 impl Module for GlobalMean8 {
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        if state.is_empty() {
+            Ok(())
+        } else {
+            Err("global-mean checkpoint must be empty".into())
+        }
+    }
     fn training_arithmetic(&self) -> TrainingArithmetic {
         TrainingArithmetic::IntegerOnly
     }
@@ -587,6 +617,81 @@ pub struct CnnFp32 {
     classes: usize,
 }
 impl CnnFp32 {
+    pub fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        let mut writer = integers::checkpoint::Writer::default();
+        writer.u64(self.ops.len() as u64);
+        for op in &self.ops {
+            match op {
+                Op::Projection(model) => {
+                    writer.u32(0);
+                    writer.bytes(&model.save_training_state()?);
+                }
+                Op::Norm(norm) => {
+                    writer.u32(1);
+                    writer.u64(norm.channels.len() as u64);
+                    for c in &norm.channels {
+                        for value in [c.mean, c.var, c.gamma, c.beta] {
+                            writer.f32(value);
+                        }
+                    }
+                }
+                Op::Conv(conv) => {
+                    writer.u32(2);
+                    save_parameters(&conv.params, &mut writer);
+                }
+                Op::Linear(linear) => {
+                    writer.u32(3);
+                    save_parameters(&linear.params, &mut writer);
+                }
+                Op::BeginSkip => writer.u32(4),
+                Op::EndSkip => writer.u32(5),
+                Op::Relu => writer.u32(6),
+                Op::Pool(_) => writer.u32(7),
+                Op::Pad(_) => writer.u32(8),
+                Op::Stride2(_) => writer.u32(9),
+                Op::GlobalMean8 => writer.u32(10),
+                Op::Flatten => writer.u32(11),
+            }
+        }
+        Ok(writer.0)
+    }
+
+    pub fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        let mut reader = integers::checkpoint::Reader::new(state);
+        reader.expect_len(self.ops.len())?;
+        for op in &mut self.ops {
+            let tag = reader.u32()?;
+            match (op, tag) {
+                (Op::Projection(model), 0) => model.load_training_state(reader.blob()?)?,
+                (Op::Norm(norm), 1) => {
+                    reader.expect_len(norm.channels.len())?;
+                    for c in &mut norm.channels {
+                        c.mean = reader.f32()?;
+                        c.var = reader.f32()?;
+                        c.gamma = reader.f32()?;
+                        c.beta = reader.f32()?;
+                    }
+                }
+                (Op::Conv(conv), 2) => load_parameters(&mut conv.params, &mut reader)?,
+                (Op::Linear(linear), 3) => load_parameters(&mut linear.params, &mut reader)?,
+                (Op::BeginSkip, 4)
+                | (Op::EndSkip, 5)
+                | (Op::Relu, 6)
+                | (Op::Pool(_), 7)
+                | (Op::Pad(_), 8)
+                | (Op::Stride2(_), 9)
+                | (Op::GlobalMean8, 10)
+                | (Op::Flatten, 11) => {}
+                _ => {
+                    return Err(format!(
+                        "FP32 checkpoint architecture mismatch at op tag {tag}"
+                    ));
+                }
+            }
+        }
+        reader.finish()
+    }
+
     pub fn cifar_predictions(&mut self, input: &Tensor, mirrored: Option<&Tensor>) -> Vec<usize> {
         let mut logits = self.forward_rows(decode_batch(input), false);
         if let Some(mirrored) = mirrored {
@@ -823,6 +928,32 @@ impl CnnFp32 {
             })
             .sum()
     }
+}
+
+fn save_parameters(params: &Parameters, writer: &mut integers::checkpoint::Writer) {
+    for values in [
+        &params.weights,
+        &params.bias,
+        &params.velocity_weights,
+        &params.velocity_bias,
+    ] {
+        writer.f32s(values);
+    }
+}
+
+fn load_parameters(
+    params: &mut Parameters,
+    reader: &mut integers::checkpoint::Reader<'_>,
+) -> Result<(), String> {
+    for values in [
+        &mut params.weights,
+        &mut params.bias,
+        &mut params.velocity_weights,
+        &mut params.velocity_bias,
+    ] {
+        reader.f32s(values)?;
+    }
+    Ok(())
 }
 
 /// The *only* shared numerical data are decoded initial parameters. Each model
@@ -1148,6 +1279,16 @@ impl SpatialPool {
 }
 
 impl Module for SpatialPool {
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        if state.is_empty() {
+            Ok(())
+        } else {
+            Err("spatial-pool checkpoint must be empty".into())
+        }
+    }
     fn training_arithmetic(&self) -> TrainingArithmetic {
         TrainingArithmetic::IntegerOnly
     }
@@ -1488,6 +1629,28 @@ mod tests {
             // Fixture tolerance after stochastic Q12 updates and normalization;
             // the unchanged-parameter forward check above is tighter.
             assert!(max_error < 0.04, "{architecture:?}: {max_error}");
+
+            let integer_state = integer.save_training_state().unwrap();
+            let fp32_state = fp32.save_training_state().unwrap();
+            seed_rng(7477);
+            let (mut restored_integer, mut restored_fp32) = build_cifar_spatial(2, architecture);
+            restored_integer
+                .load_training_state(&integer_state)
+                .unwrap();
+            restored_fp32.load_training_state(&fp32_state).unwrap();
+            restored_integer.set_training(false);
+            integer.set_training(false);
+            seed_rng(991);
+            let restored_logits = restored_integer.forward_batch(&input);
+            seed_rng(991);
+            let original_logits = integer.forward_batch(&input);
+            assert_eq!(
+                restored_logits.data, original_logits.data,
+                "{architecture:?}"
+            );
+            let restored_reference = restored_fp32.forward_rows(decode_batch(&input), false);
+            let expected = fp32.forward_rows(decode_batch(&input), false);
+            assert_eq!(restored_reference, expected, "{architecture:?}");
         }
     }
     #[test]

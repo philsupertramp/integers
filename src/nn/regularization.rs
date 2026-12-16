@@ -71,6 +71,16 @@ impl Module for Dropout {
     fn name(&self) -> &'static str {
         "Dropout"
     }
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        if state.is_empty() {
+            Ok(())
+        } else {
+            Err("Dropout checkpoint must be empty".into())
+        }
+    }
     fn describe(&self) -> String {
         format!(
             "Dropout(p={:.2}, training={})",
@@ -245,6 +255,28 @@ impl Module for BatchNorm1D {
     }
     fn name(&self) -> &'static str {
         "BatchNorm1D"
+    }
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        let mut w = crate::checkpoint::Writer::default();
+        w.tensor(&self.gamma);
+        w.tensor(&self.beta);
+        w.f64s(&self.running_mean);
+        w.f64s(&self.running_var);
+        w.tensor(&self.vel_gamma);
+        w.tensor(&self.vel_beta);
+        Ok(w.0)
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        let mut r = crate::checkpoint::Reader::new(state);
+        for t in [&mut self.gamma, &mut self.beta] {
+            r.tensor(t)?;
+        }
+        r.f64s(&mut self.running_mean)?;
+        r.f64s(&mut self.running_var)?;
+        for t in [&mut self.vel_gamma, &mut self.vel_beta] {
+            r.tensor(t)?;
+        }
+        r.finish()
     }
     fn describe(&self) -> String {
         format!(
@@ -547,6 +579,28 @@ impl Module for BatchNorm2D {
     }
     fn name(&self) -> &'static str {
         "BatchNorm2D"
+    }
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        let mut w = crate::checkpoint::Writer::default();
+        w.tensor(&self.gamma);
+        w.tensor(&self.beta);
+        w.f64s(&self.running_mean);
+        w.f64s(&self.running_var);
+        w.tensor(&self.vel_gamma);
+        w.tensor(&self.vel_beta);
+        Ok(w.0)
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        let mut r = crate::checkpoint::Reader::new(state);
+        for t in [&mut self.gamma, &mut self.beta] {
+            r.tensor(t)?;
+        }
+        r.f64s(&mut self.running_mean)?;
+        r.f64s(&mut self.running_var)?;
+        for t in [&mut self.vel_gamma, &mut self.vel_beta] {
+            r.tensor(t)?;
+        }
+        r.finish()
     }
     fn describe(&self) -> String {
         format!(
@@ -924,6 +978,16 @@ impl Module for MaxPool2D {
     }
     fn name(&self) -> &'static str {
         "MaxPool2D"
+    }
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        if state.is_empty() {
+            Ok(())
+        } else {
+            Err("MaxPool2D checkpoint must be empty".into())
+        }
     }
     fn describe(&self) -> String {
         format!(

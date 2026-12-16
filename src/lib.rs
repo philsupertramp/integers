@@ -50,6 +50,8 @@
 //!     }
 //! }
 //! ```
+#[doc(hidden)]
+pub mod checkpoint;
 pub mod data;
 pub mod nn;
 

@@ -233,6 +233,27 @@ fn sum(a: &Tensor, b: Tensor) -> Tensor {
 }
 impl Module for Residual {
     common!();
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        let mut writer = crate::checkpoint::Writer::default();
+        writer.bytes(&self.body.save_training_state()?);
+        writer.u64(self.projection.is_some() as u64);
+        if let Some(projection) = &self.projection {
+            writer.bytes(&projection.save_training_state()?);
+        }
+        Ok(writer.0)
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        let mut reader = crate::checkpoint::Reader::new(state);
+        self.body.load_training_state(reader.blob()?)?;
+        let has_projection = reader.u64()? != 0;
+        if has_projection != self.projection.is_some() {
+            return Err("residual checkpoint projection mismatch".into());
+        }
+        if let Some(projection) = &mut self.projection {
+            projection.load_training_state(reader.blob()?)?;
+        }
+        reader.finish()
+    }
     fn forward_batch(&mut self, x: &Tensor) -> Tensor {
         let y = self.body.forward_batch(x);
         match &mut self.projection {

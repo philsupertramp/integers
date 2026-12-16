@@ -242,6 +242,25 @@ impl Module for Conv2D {
     fn name(&self) -> &'static str {
         "Conv2D"
     }
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        let mut writer = crate::checkpoint::Writer::default();
+        for tensor in [&self.kernels, &self.biases, &self.vel_k, &self.vel_b] {
+            writer.tensor(tensor);
+        }
+        Ok(writer.0)
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        let mut reader = crate::checkpoint::Reader::new(state);
+        for tensor in [
+            &mut self.kernels,
+            &mut self.biases,
+            &mut self.vel_k,
+            &mut self.vel_b,
+        ] {
+            reader.tensor(tensor)?;
+        }
+        reader.finish()
+    }
     fn describe(&self) -> String {
         let clip = if self.grad_clip == i32::MAX {
             "off".into()

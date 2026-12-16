@@ -55,6 +55,31 @@ impl Norm {
 }
 impl Module for Norm {
     common!();
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        let mut writer = crate::checkpoint::Writer::default();
+        writer.u64(self.channels as u64);
+        writer.u64(self.batch_mode as u64);
+        for &(mean, variance) in &self.running {
+            writer.i128(mean);
+            writer.i128(variance);
+        }
+        Affine::save_params(&self.gamma, &mut writer);
+        Affine::save_params(&self.beta, &mut writer);
+        Ok(writer.0)
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        let mut reader = crate::checkpoint::Reader::new(state);
+        if reader.u64()? != self.channels as u64 || reader.u64()? != self.batch_mode as u64 {
+            return Err("normalization checkpoint configuration mismatch".into());
+        }
+        for (mean, variance) in &mut self.running {
+            *mean = reader.i128()?;
+            *variance = reader.i128()?;
+        }
+        Affine::load_params(&mut self.gamma, &mut reader)?;
+        Affine::load_params(&mut self.beta, &mut reader)?;
+        reader.finish()
+    }
     fn set_training(&mut self, training: bool) {
         self.training = training
     }

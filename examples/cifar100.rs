@@ -10,6 +10,7 @@ use integers::dyadic::requantize;
 use integers::nn::{
     Linear, ReLU, Sequential,
     research::{Affine, Norm, Precision, cross_entropy},
+    training::{BatchReport, TrainableModel, Trainer, TrainingCheckpoint},
 };
 use integers::rng::{XorShift64, seed_rng, with_rng_seed};
 use integers::{Dyadic, Tensor, argmax};
@@ -85,6 +86,14 @@ fn resnet_shift(epoch: usize) -> u32 {
     }
 }
 
+fn rate_for_config(scheduled: bool, shift: u32) -> String {
+    if scheduled {
+        "step200".into()
+    } else {
+        format!("2^-{shift}")
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputKind {
     Features,
@@ -107,6 +116,7 @@ struct Dataset {
     labels: Vec<usize>,
     pixels: Vec<u8>,
     input: InputKind,
+    fingerprint: u64,
 }
 
 impl Dataset {
@@ -118,6 +128,7 @@ impl Dataset {
             labels: Vec::with_capacity(rows),
             pixels: Vec::new(),
             input,
+            fingerprint: 0xcbf2_9ce4_8422_2325,
         };
         if input == InputKind::Features {
             data.features.reserve_exact(rows * FEATURES);
@@ -130,6 +141,10 @@ impl Dataset {
         let mut counts = [0; CLASSES];
         for _ in 0..rows {
             file.read_exact(&mut record)?;
+            for byte in &record {
+                data.fingerprint =
+                    (data.fingerprint ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
             let label = usize::from(record[1]); // fine label, after the coarse label
             let count = counts.get_mut(label).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid CIFAR-100 fine label")
@@ -276,6 +291,23 @@ enum Augmentation {
     Crop(XorShift64),
 }
 
+impl Augmentation {
+    fn state(&self) -> u64 {
+        match self {
+            Self::Plain | Self::Mirror => 0,
+            Self::Flip(rng) | Self::Crop(rng) => rng.state(),
+        }
+    }
+
+    fn restore(&mut self, state: u64) -> Result<(), String> {
+        match self {
+            Self::Plain | Self::Mirror if state == 0 => Ok(()),
+            Self::Plain | Self::Mirror => Err("unexpected augmentation RNG state".into()),
+            Self::Flip(rng) | Self::Crop(rng) => rng.set_state(state).map_err(str::to_owned),
+        }
+    }
+}
+
 fn inputs(data: &Dataset, rows: &[usize], augmentation: &mut Augmentation) -> Tensor {
     let shape = match data.input {
         InputKind::Features => vec![rows.len(), FEATURES],
@@ -319,6 +351,91 @@ enum Backend {
     Fp32Spatial(cnn_reference::CnnFp32),
 }
 
+struct ResumeState {
+    next_epoch: usize,
+}
+
+struct CheckpointConfig<'a> {
+    path: &'a str,
+    architecture: &'a str,
+    backend: &'a str,
+    seed: u64,
+    lr: &'a str,
+    train_per_class: usize,
+    width: usize,
+    augmentation: &'a str,
+    activation: &'a str,
+    evaluation: &'a str,
+    test_path: &'a str,
+    fingerprint: u64,
+}
+
+fn checkpoint_config(c: CheckpointConfig<'_>) -> String {
+    format!(
+        "v1|data={}|fingerprint={:016x}|test={}|arch={}|backend={}|seed={}|lr={}|per_class={}|width={}|aug={}|activation={}|eval={}|batch={BATCH}",
+        c.path,
+        c.fingerprint,
+        c.test_path,
+        c.architecture,
+        c.backend,
+        c.seed,
+        c.lr,
+        c.train_per_class,
+        c.width,
+        c.augmentation,
+        c.activation,
+        c.evaluation
+    )
+}
+
+fn save_checkpoint(
+    path: &Path,
+    config: &str,
+    next_epoch: usize,
+    model: &Backend,
+    order: &[usize],
+    shuffle_rng: &XorShift64,
+    augmentation: &Augmentation,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut sampler = integers::checkpoint::Writer::default();
+    sampler.u64(order.len() as u64);
+    for &row in order {
+        sampler.u64(row as u64);
+    }
+    sampler.u64(shuffle_rng.state());
+    sampler.u64(augmentation.state());
+    sampler.u64(integers::rng::rng_state());
+    TrainingCheckpoint::capture(model, next_epoch, sampler.0)?.save(path, config)
+}
+
+fn load_checkpoint(
+    path: &Path,
+    config: &str,
+    model: &mut Backend,
+    order: &mut [usize],
+    shuffle_rng: &mut XorShift64,
+    augmentation: &mut Augmentation,
+) -> Result<ResumeState, Box<dyn std::error::Error>> {
+    let checkpoint = TrainingCheckpoint::load(path, config)?;
+    let mut reader = integers::checkpoint::Reader::new(&checkpoint.sampler_state);
+    reader.expect_len(order.len())?;
+    for row in order.iter_mut() {
+        *row = usize::try_from(reader.u64()?)?;
+    }
+    let shuffle_state = reader.u64()?;
+    let augmentation_state = reader.u64()?;
+    let arithmetic_state = reader.u64()?;
+    reader.finish()?;
+
+    shuffle_rng.set_state(shuffle_state)?;
+    augmentation.restore(augmentation_state)?;
+    checkpoint.restore(model)?;
+    integers::rng::restore_rng_state(arithmetic_state)?;
+    Ok(ResumeState {
+        next_epoch: checkpoint.next_epoch,
+    })
+}
+
 fn blended_class(first: &[Dyadic], second: &[Dyadic]) -> usize {
     // Both rows have a shared scale (s <= 30). Compare exact sums without
     // averaging or clipping them into i32 storage.
@@ -335,6 +452,22 @@ fn blended_class(first: &[Dyadic], second: &[Dyadic]) -> usize {
 }
 
 impl Backend {
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Integer(model) | Self::Adaptive(model) => model.save_training_state(),
+            Self::Fp32(model) => model.save_training_state(),
+            Self::Fp32Spatial(model) => model.save_training_state(),
+        }
+    }
+
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        match self {
+            Self::Integer(model) | Self::Adaptive(model) => model.load_training_state(state),
+            Self::Fp32(model) => model.load_training_state(state),
+            Self::Fp32Spatial(model) => model.load_training_state(state),
+        }
+    }
+
     fn new(name: &str, width: usize, layer_norm: bool) -> Result<Self, Box<dyn std::error::Error>> {
         if name == "integer" && layer_norm {
             return Err("layer normalization requires the adaptive or fp32 backend".into());
@@ -392,16 +525,48 @@ impl Backend {
         }
     }
 
-    fn train(&mut self, inputs: &Tensor, labels: &[usize], lr_shift: u32) -> (usize, f64) {
+    fn train(
+        &mut self,
+        inputs: &Tensor,
+        labels: &[usize],
+        lr_shift: u32,
+        profile_layers: bool,
+    ) -> (usize, f64, Vec<(String, u128)>) {
         let (model, fixed_scale) = match self {
             Self::Integer(model) => (model, true),
             Self::Adaptive(model) => (model, false),
-            Self::Fp32(model) => return model.train(inputs, labels, lr_shift),
-            Self::Fp32Spatial(model) => return model.train_cifar_batch(inputs, labels, lr_shift),
+            Self::Fp32(model) => {
+                let started = Instant::now();
+                let (correct, loss) = model.train(inputs, labels, lr_shift);
+                return (
+                    correct,
+                    loss,
+                    vec![("FP32 reference batch".into(), started.elapsed().as_nanos())],
+                );
+            }
+            Self::Fp32Spatial(model) => {
+                let started = Instant::now();
+                let (correct, loss) = model.train_cifar_batch(inputs, labels, lr_shift);
+                return (
+                    correct,
+                    loss,
+                    vec![(
+                        "FP32 spatial reference batch".into(),
+                        started.elapsed().as_nanos(),
+                    )],
+                );
+            }
         };
         model.set_training(true);
         model.zero_grad();
-        let logits = model.forward_batch(inputs);
+        let mut forward_ns = vec![0; model.layers.len()];
+        let mut backward_ns = vec![0; model.layers.len()];
+        let mut update_ns = vec![0; model.layers.len()];
+        let logits = if profile_layers {
+            model.forward_batch_timed(inputs, &mut forward_ns)
+        } else {
+            model.forward_batch(inputs)
+        };
         let (loss, mut gradient) = cross_entropy(&logits, labels);
         // Bound the gradient accumulator scale. Keeping Q16 preserves
         // small non-target gradients without risking Q30 batch sums.
@@ -410,15 +575,61 @@ impl Backend {
                 *value = requantize(*value, 16, i32::MIN, i32::MAX).0;
             }
         }
-        model.backward_batch(&gradient);
-        model.update(lr_shift);
+        if profile_layers {
+            model.backward_batch_timed(&gradient, &mut backward_ns);
+            model.update_timed(lr_shift, &mut update_ns);
+        } else {
+            model.backward_batch(&gradient);
+            model.update(lr_shift);
+        }
         let correct = logits
             .iter()
             .zip(labels)
             .filter(|(row, label)| argmax(row.data) == **label)
             .count();
         let loss_sum = loss.data.iter().map(|value| value.to_f64()).sum();
-        (correct, loss_sum)
+        let layers = if profile_layers {
+            model
+                .layers
+                .iter()
+                .enumerate()
+                .map(|(i, layer)| {
+                    (
+                        format!("{}[{}]", layer.name(), i),
+                        forward_ns[i] + backward_ns[i] + update_ns[i],
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (correct, loss_sum, layers)
+    }
+}
+
+impl TrainableModel for Backend {
+    fn train_batch(
+        &mut self,
+        inputs: &Tensor,
+        labels: &[usize],
+        learning_rate_shift: u32,
+        profile_layers: bool,
+    ) -> Result<BatchReport, String> {
+        let (correct, loss_sum, layer_ns) =
+            Backend::train(self, inputs, labels, learning_rate_shift, profile_layers);
+        Ok(BatchReport {
+            correct,
+            loss_sum,
+            layer_ns,
+        })
+    }
+
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        Backend::save_training_state(self)
+    }
+
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        Backend::load_training_state(self, state)
     }
 }
 
@@ -537,6 +748,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|v| v.parse::<u64>())
         .transpose()?
         .map(std::time::Duration::from_secs);
+    let trainer = Trainer::new(BATCH, budget, profile);
     seed_rng(seed);
     let model_started = Instant::now();
     let (mut model, input) = if let Some(architecture) = spatial {
@@ -564,6 +776,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dataset_load = dataset_started.elapsed();
     let (mut order, validation) = split(&train.labels, train_per_class);
     let mut shuffle_rng = XorShift64::new(seed.rotate_left(32));
+    let checkpoint_path = std::env::var_os("INTEGER_CHECKPOINT_PATH").map(std::path::PathBuf::from);
+    let resume = std::env::var("INTEGER_RESUME").is_ok_and(|v| v == "1");
+    if resume && checkpoint_path.is_none() {
+        return Err("INTEGER_RESUME=1 requires INTEGER_CHECKPOINT_PATH".into());
+    }
+    let config = checkpoint_config(CheckpointConfig {
+        path: &args[0],
+        architecture,
+        backend,
+        seed,
+        lr: &rate_for_config(scheduled, lr_shift),
+        train_per_class,
+        width,
+        augmentation,
+        activation,
+        evaluation,
+        test_path: args.get(1).map_or("-", String::as_str),
+        fingerprint: train.fingerprint,
+    });
+    let resume_state = if resume {
+        Some(load_checkpoint(
+            checkpoint_path.as_deref().expect("checked above"),
+            &config,
+            &mut model,
+            &mut order,
+            &mut shuffle_rng,
+            &mut transform,
+        )?)
+    } else {
+        None
+    };
     let rate = if scheduled {
         "step200".to_owned()
     } else {
@@ -575,6 +818,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         validation.len(),
         budget.map_or_else(|| "none".to_owned(), |d| d.as_secs().to_string())
     );
+    if let Some(state) = &resume_state {
+        println!("resumed_next_epoch={}", state.next_epoch);
+    }
     if profile {
         println!(
             "profile_setup model_init_ms={} dataset_load_ms={}",
@@ -591,7 +837,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eval_started.elapsed().as_millis()
         );
     }
-    for epoch in 1..=epochs {
+    let first_epoch = resume_state.map_or(1, |state| state.next_epoch);
+    for epoch in first_epoch..=epochs {
         let epoch_started = Instant::now();
         let lr_shift = if scheduled {
             resnet_shift(epoch)
@@ -599,34 +846,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             lr_shift
         };
         shuffle(&mut order, &mut shuffle_rng);
-        let mut correct = 0;
-        let mut loss_sum = 0.0;
-        let mut input_time = std::time::Duration::ZERO;
-        let mut train_time = std::time::Duration::ZERO;
-        for batch in order.chunks(BATCH) {
-            let labels: Vec<_> = batch.iter().map(|&row| train.labels[row]).collect();
-            let input_started = Instant::now();
-            let batch_inputs = inputs(&train, batch, &mut transform);
-            input_time += input_started.elapsed();
-            let train_started = Instant::now();
-            let (batch_correct, batch_loss) = model.train(&batch_inputs, &labels, lr_shift);
-            train_time += train_started.elapsed();
-            correct += batch_correct;
-            loss_sum += batch_loss;
-        }
+        let report = trainer.train_epoch(&mut model, &order, &train.labels, lr_shift, |batch| {
+            inputs(&train, batch, &mut transform)
+        })?;
         print!(
-            "epoch={epoch} train={correct}/{} loss={:.4} elapsed={:.1}s ",
-            order.len(),
-            loss_sum / order.len() as f64,
-            start.elapsed().as_secs_f64()
+            "epoch={epoch} train={}/{} loss={:.4} elapsed={:.1}s ",
+            report.correct,
+            report.samples,
+            report.loss_sum / report.samples as f64,
+            trainer.elapsed().as_secs_f64()
         );
         if profile {
             print!(
                 "profile_input_ms={} profile_train_ms={} profile_epoch_ms={} ",
-                input_time.as_millis(),
-                train_time.as_millis(),
+                report.input_ns / 1_000_000,
+                report.train_ns / 1_000_000,
                 epoch_started.elapsed().as_millis()
             );
+            let mut hottest: Vec<_> = report.layer_ns.iter().collect();
+            hottest.sort_unstable_by_key(|(_, nanos)| std::cmp::Reverse(*nanos));
+            for (name, nanos) in hottest.into_iter().take(5) {
+                print!("profile_layer={name}:{:.3}ms ", *nanos as f64 / 1e6);
+            }
         }
         if scheduled {
             print!("lr=2^-{lr_shift} ");
@@ -636,10 +877,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if profile {
             println!("profile_eval_ms={}", eval_started.elapsed().as_millis());
         }
-        if budget.is_some_and(|limit| start.elapsed() >= limit) {
+        if let Some(path) = &checkpoint_path {
+            save_checkpoint(
+                path,
+                &config,
+                epoch + 1,
+                &model,
+                &order,
+                &shuffle_rng,
+                &transform,
+            )?;
             println!(
-                "stopped_at_epoch={epoch} reason=time_budget elapsed_secs={:.1} checkpoint=none",
-                start.elapsed().as_secs_f64()
+                "checkpoint_saved={} next_epoch={}",
+                path.display(),
+                epoch + 1
+            );
+        }
+        if trainer.budget_expired() {
+            println!(
+                "stopped_at_epoch={epoch} reason=time_budget elapsed_secs={:.1} checkpoint={}",
+                start.elapsed().as_secs_f64(),
+                checkpoint_path
+                    .as_deref()
+                    .map_or_else(|| "none".into(), |p| p.display().to_string())
             );
             return Ok(());
         }
@@ -687,11 +947,11 @@ mod tests {
         for backend in ["adaptive", "fp32"] {
             seed_rng(1337);
             let mut model = Backend::new(backend, 8, true).unwrap();
-            let (_, initial_loss) = model.train(&batch, &labels, 4);
+            let (_, initial_loss, _) = model.train(&batch, &labels, 4, false);
             for _ in 0..15 {
-                model.train(&batch, &labels, 4);
+                model.train(&batch, &labels, 4, false);
             }
-            let (correct, loss) = model.train(&batch, &labels, 4);
+            let (correct, loss, _) = model.train(&batch, &labels, 4, false);
             assert_eq!(correct, rows, "{backend}");
             assert!(loss < initial_loss / 2.0, "{backend} loss={loss}");
         }

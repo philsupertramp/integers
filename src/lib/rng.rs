@@ -25,6 +25,20 @@ impl XorShift64 {
         Self { state: seed }
     }
 
+    /// State access for deterministic epoch-boundary checkpoints.
+    pub fn state(&self) -> u64 {
+        self.state
+    }
+
+    /// Restore a previously saved nonzero state.
+    pub fn set_state(&mut self, state: u64) -> Result<(), &'static str> {
+        if state == 0 {
+            return Err("XorShift64 state must be nonzero");
+        }
+        self.state = state;
+        Ok(())
+    }
+
     /// Advance the state and return the next pseudo-random `u64`.
     #[inline]
     pub fn next_u64(&mut self) -> u64 {
@@ -126,6 +140,20 @@ pub fn seed_rng(s: u64) {
     });
 }
 
+/// Read/restore the thread-local arithmetic-rounding stream at a safe boundary.
+pub fn rng_state() -> u64 {
+    RNG.with(|cell| cell.get().state())
+}
+
+pub fn restore_rng_state(state: u64) -> Result<(), &'static str> {
+    RNG.with(|cell| {
+        let mut rng = cell.get();
+        rng.set_state(state)?;
+        cell.set(rng);
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,5 +211,16 @@ mod tests {
     #[should_panic]
     fn zero_seed_panics() {
         XorShift64::new(0);
+    }
+
+    #[test]
+    fn thread_rng_state_roundtrips_for_checkpoints() {
+        seed_rng(0x1234_5678);
+        let _ = rng_next();
+        let saved = rng_state();
+        let expected = rng_next();
+        restore_rng_state(saved).unwrap();
+        assert_eq!(rng_next(), expected);
+        assert!(restore_rng_state(0).is_err());
     }
 }

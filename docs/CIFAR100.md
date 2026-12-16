@@ -244,9 +244,13 @@ For the full schedule replace `5 step200` with `200 step200`. For a matched
 constant-rate comparison use `200 4`. Measure fine-label top-1 on the
 5,000 validation images before selecting a recipe for official testing.
 
-The runner supports low-overhead phase timing and an epoch-boundary wall-clock
-budget. `INTEGER_PROFILE=1` reports model/dataset setup, input preparation,
-training, and validation time. `INTEGER_TIME_BUDGET_SECS` stops cleanly after
+The shared `nn::training::Trainer` drives indexed batches for any
+`TrainableModel`; `Sequential` implements that contract, and the CIFAR
+reference backends adapt it without moving their independent backward/update
+math into the runner. `INTEGER_PROFILE=1` reports model/dataset setup, input
+preparation, training, validation, and hottest top-level layer timings
+(forward + backward + update for `Sequential`, whole reference batch for the
+independent FP32 oracles). `INTEGER_TIME_BUDGET_SECS` stops cleanly after
 the next completed validation when the budget is reached; it never evaluates
 the optional official test file on a budget stop. Example:
 
@@ -256,8 +260,30 @@ INTEGER_PROFILE=1 INTEGER_TIME_BUDGET_SECS=900 \
   /path/to/train.bin - 2027 200 step200 450 adaptive 16 crop batch-norm single
 ```
 
-Budgeted runs report `checkpoint=none`: they are bounded pilot runs, not
-resumable experiments. Do not treat them as equivalent to a full epoch budget.
+Set `INTEGER_CHECKPOINT_PATH=/path/to/run.ckpt` to atomically save model,
+optimizer, normalization and sampler/RNG state after every completed epoch.
+To continue from that checkpoint, keep the same training/data configuration,
+increase the epoch target if desired, and set `INTEGER_RESUME=1`. Resume
+rejects a changed config or CIFAR training-file fingerprint. Checkpoints are
+safe-boundary snapshots: killing a run mid-epoch leaves the last completed
+epoch intact, and that partial epoch is replayed after resume. The training
+file fingerprint is FNV-1a over the verified binary records; the checkpoint
+also binds to the supplied train/test paths and model/training settings.
+
+```sh
+INTEGER_CHECKPOINT_PATH=/path/to/run.ckpt \
+INTEGER_TIME_BUDGET_SECS=900 \
+  target/release/examples/cifar100 --architecture resnet20 \
+  /path/to/train.bin - 2027 200 step200 450 adaptive 16 crop batch-norm single
+
+INTEGER_CHECKPOINT_PATH=/path/to/run.ckpt INTEGER_RESUME=1 \
+  target/release/examples/cifar100 --architecture resnet20 \
+  /path/to/train.bin - 2027 200 step200 450 adaptive 16 crop batch-norm single
+```
+
+Budgeted runs without `INTEGER_CHECKPOINT_PATH` report `checkpoint=none` and
+are bounded pilots, not resumable experiments. Do not treat them as equivalent
+to a full epoch budget.
 Crop preparation now reuses one scratch image per minibatch rather than
 allocating one per training row. This is an allocation reduction, not yet a
 measured end-to-end speedup. A smoke run (`fp32`, width 1, 100 training rows,
@@ -266,15 +292,29 @@ training 55 ms, validation 751 ms, and stopped after epoch 1 at 1.6 s total.
 This only verifies profiler/budget behavior; the deliberately tiny model is
 not an accuracy or representative performance result.
 
+A separate ResNet-20 profile smoke at width 2 and 100 training examples
+reported 411 ms for training (four batches), with the five hottest top-level
+integer residual blocks at 35–58 ms each; initial/final validation took
+7.3/8.1 s on this shared laptop. The validation-dominated, tiny-width run
+is evidence that stage profiling and budgeted checkpointing work, not a
+representative ResNet-20 throughput estimate. The model-level integer
+convolution fast path was separately compared to its wide fallback: on the
+same short seed-2027 adaptive residual validation workload, all printed
+metrics matched, and optimized timings were 45.88/47.12 s versus 80.64/92.53 s
+for the fallback. See the caveats and exact setup in the prior kernel
+benchmark section; do not generalize this validation-heavy ratio to training.
+
 **Compute-budget update (2026-12-16):** A paired 5-epoch run on the laptop
 was stopped during its first training epoch, after both backends reported
 the same initialization validation result (53/5,000, 1.06%). It produced
 no trained-epoch accuracy, loss, or runtime comparison and accessed no
-official test data. A larger run is not justified until we have a measured
-per-epoch benchmark and resumable checkpoints. Next work should profile
-the convolution and batch pipeline, then compare any optimization against
-the exact integer/reference fixtures before scheduling one short validation
-run. Do not extrapolate the compact-model timing to ResNet-20.
+official test data. The shared trainer, per-layer profiling, epoch-boundary
+budget and exact-resume checkpoints were added afterwards. Next use those
+tools to profile the convolution blocks at the intended width, then benchmark
+one targeted kernel/batch optimization against the independent numerical
+fixtures. Schedule another bounded validation pilot only after estimating
+its cost from that representative profile. Do not extrapolate compact-model
+timings to ResNet-20.
 
 ### Compact model checks
 

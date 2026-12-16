@@ -253,6 +253,53 @@ impl Reference {
         }
     }
 
+    pub(super) fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        let mut writer = integers::checkpoint::Writer::default();
+        for values in [
+            &self.hidden.weights,
+            &self.hidden.bias,
+            &self.hidden.velocity_weights,
+            &self.hidden.velocity_bias,
+            &self.output.weights,
+            &self.output.bias,
+            &self.output.velocity_weights,
+            &self.output.velocity_bias,
+        ] {
+            writer.f32s(values);
+        }
+        writer.u64(self.norm.is_some() as u64);
+        if let Some(norm) = &self.norm {
+            for values in [&norm.gamma, &norm.beta] {
+                writer.f32s(values);
+            }
+        }
+        Ok(writer.0)
+    }
+
+    pub(super) fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        let mut reader = integers::checkpoint::Reader::new(state);
+        for values in [
+            &mut self.hidden.weights,
+            &mut self.hidden.bias,
+            &mut self.hidden.velocity_weights,
+            &mut self.hidden.velocity_bias,
+            &mut self.output.weights,
+            &mut self.output.bias,
+            &mut self.output.velocity_weights,
+            &mut self.output.velocity_bias,
+        ] {
+            reader.f32s(values)?;
+        }
+        if (reader.u64()? != 0) != self.norm.is_some() {
+            return Err("FP32 MLP normalization checkpoint mismatch".into());
+        }
+        if let Some(norm) = &mut self.norm {
+            reader.f32s(&mut norm.gamma)?;
+            reader.f32s(&mut norm.beta)?;
+        }
+        reader.finish()
+    }
+
     fn forward(&self, input: &[f32]) -> (Vec<f32>, Vec<f32>, Option<Normalized>) {
         let hidden = self.hidden.forward(input);
         let (mut hidden, cache) = if let Some(norm) = &self.norm {

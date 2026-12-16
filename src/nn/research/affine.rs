@@ -106,6 +106,58 @@ impl Affine {
     pub fn velocity(&self) -> &[Block] {
         &self.w.velocity
     }
+    pub(super) fn save_params(params: &Params, writer: &mut crate::checkpoint::Writer) {
+        writer.u64(params.value.shape.len() as u64);
+        for &dim in &params.value.shape {
+            writer.u64(dim as u64);
+        }
+        writer.u32(params.value.shift);
+        writer.i32s(&params.value.values);
+        writer.u64(params.velocity.len() as u64);
+        for block in &params.velocity {
+            writer.u32(block.shift);
+            writer.i32s(&block.values);
+        }
+    }
+    pub(super) fn load_params(
+        params: &mut Params,
+        reader: &mut crate::checkpoint::Reader<'_>,
+    ) -> Result<(), String> {
+        reader.expect_len(params.value.shape.len())?;
+        for &dim in &params.value.shape {
+            if reader.u64()? != dim as u64 {
+                return Err("affine checkpoint shape mismatch".into());
+            }
+        }
+        let shift = reader.u32()?;
+        if shift > 30 {
+            return Err("affine checkpoint scale out of range".into());
+        }
+        reader.i32s(&mut params.value.values)?;
+        params.value.shift = shift;
+        let velocity_count =
+            usize::try_from(reader.u64()?).map_err(|_| "affine velocity count overflow")?;
+        if velocity_count != 0 && velocity_count != params.value.shape[0] {
+            return Err("affine checkpoint velocity count mismatch".into());
+        }
+        let width = params.grad.len() / params.value.shape[0];
+        let mut velocity = Vec::with_capacity(velocity_count);
+        for _ in 0..velocity_count {
+            let shift = reader.u32()?;
+            if shift > 30 {
+                return Err("affine velocity scale out of range".into());
+            }
+            let mut values = vec![0; width];
+            reader.i32s(&mut values)?;
+            velocity.push(Block {
+                values,
+                shape: vec![width],
+                shift,
+            });
+        }
+        params.velocity = velocity;
+        Ok(())
+    }
     fn product(&self, a: i128, b: i128) -> i128 {
         let x = a * b;
         match self.early {
@@ -177,6 +229,18 @@ impl Map {
 }
 impl Module for Affine {
     common!();
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        let mut writer = crate::checkpoint::Writer::default();
+        Self::save_params(&self.w, &mut writer);
+        Self::save_params(&self.b, &mut writer);
+        Ok(writer.0)
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        let mut reader = crate::checkpoint::Reader::new(state);
+        Self::load_params(&mut self.w, &mut reader)?;
+        Self::load_params(&mut self.b, &mut reader)?;
+        reader.finish()
+    }
     fn forward_batch(&mut self, input: &Tensor) -> Tensor {
         check(input);
         let map = Map::new(&input.shape, &self.w.value.shape);

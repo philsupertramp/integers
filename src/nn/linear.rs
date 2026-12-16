@@ -338,6 +338,25 @@ impl Module for Linear {
     fn name(&self) -> &'static str {
         "Linear"
     }
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        let mut writer = crate::checkpoint::Writer::default();
+        for tensor in [&self.weights, &self.biases, &self.vel_w, &self.vel_b] {
+            writer.tensor(tensor);
+        }
+        Ok(writer.0)
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        let mut reader = crate::checkpoint::Reader::new(state);
+        for tensor in [
+            &mut self.weights,
+            &mut self.biases,
+            &mut self.vel_w,
+            &mut self.vel_b,
+        ] {
+            reader.tensor(tensor)?;
+        }
+        reader.finish()
+    }
     fn describe(&self) -> String {
         let ws = self.weights.data.first().map_or(0, |w| w.s);
         let clip = if self.grad_clip == i32::MAX {
