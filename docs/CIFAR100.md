@@ -110,3 +110,29 @@ additional compiler flags or Cargo features. Each official-test run took
 the concurrent local workload. A two-epoch validation run on 9,000 training
 images reproduced the same training counts, loss and validation counts after
 the fixed-size chunk change for Rust 1.100 Clippy (`7f828bd`).
+
+## Wider adaptive candidate
+
+The development screen used only the training partition. At seed 2027 the
+256-unit FP32 model with layer normalization and crop/flip reached 38.10%
+validation accuracy after 25 epochs at `2^-4`, versus 37.66% at `2^-5`
+(single-view evaluation). Before the holdout runs, the candidate was fixed
+at width 256, 25 epochs, constant `2^-4`, crop/flip, layer normalization and
+mirror evaluation. The confirmation pairs the adaptive integer backend and
+FP32 at each fresh seed. A neighboring-rate run at `2^-5` is validation-only.
+
+```sh
+cargo build --locked --release --example cifar100
+for seed in 7477 8581 9697; do
+  for backend in adaptive fp32; do
+    target/release/examples/cifar100 /path/to/train.bin /path/to/test.bin \
+      "$seed" 25 4 450 "$backend" 256 crop layer-norm mirror
+  done
+done
+target/release/examples/cifar100 /path/to/train.bin - \
+  7477 25 5 450 adaptive 256 crop layer-norm mirror
+```
+
+The official test partition was previously used for the fixed-grid control.
+The wider candidate's settings came from validation runs; the new seed set
+does not make the official images a new independent dataset.

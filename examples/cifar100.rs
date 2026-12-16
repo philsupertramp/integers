@@ -465,6 +465,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn adaptive_and_fp32_backends_learn_the_same_separable_batch() {
+        let rows = 8;
+        let batch = Tensor::from_vec(
+            (0..rows * FEATURES)
+                .map(|i| {
+                    let signal = if i / FEATURES < rows / 2 { UNIT } else { -UNIT };
+                    Dyadic::new(if i % FEATURES < 32 { signal } else { 0 }, SHIFT)
+                })
+                .collect(),
+            vec![rows, FEATURES],
+        );
+        let labels = [0, 0, 0, 0, 1, 1, 1, 1];
+        for backend in ["adaptive", "fp32"] {
+            seed_rng(1337);
+            let mut model = Backend::new(backend, 8, true).unwrap();
+            let (_, initial_loss) = model.train(&batch, &labels, 4);
+            for _ in 0..15 {
+                model.train(&batch, &labels, 4);
+            }
+            let (correct, loss) = model.train(&batch, &labels, 4);
+            assert_eq!(correct, rows, "{backend}");
+            assert!(loss < initial_loss / 2.0, "{backend} loss={loss}");
+        }
+    }
+
+    #[test]
     fn reflected_view_ensemble_compares_logits_at_a_common_scale() {
         let left = [Dyadic::new(8, 2), Dyadic::new(3, 2)];
         let right = [Dyadic::new(1, 0), Dyadic::new(3, 0)];
