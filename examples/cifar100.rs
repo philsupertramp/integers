@@ -66,7 +66,7 @@ impl Dataset {
 
 fn extract_features(pixels: &[u8], out: &mut Vec<Dyadic>) {
     // Per-channel 4×4 block means, centered at the fixed 8-bit midpoint.
-    for channel in pixels.chunks_exact(PLANE) {
+    for channel in pixels.as_chunks::<PLANE>().0 {
         for top in (0..SIDE).step_by(COLOR_CELL) {
             for left in (0..SIDE).step_by(COLOR_CELL) {
                 let mut sum = 0;
@@ -298,7 +298,12 @@ mod tests {
             }
             assert_eq!(counts, [quota; CLASSES]);
         }
-        for (subset, group) in small.chunks_exact(90).zip(full.chunks_exact(450)) {
+        for (subset, group) in small
+            .as_chunks::<90>()
+            .0
+            .iter()
+            .zip(full.as_chunks::<450>().0)
+        {
             assert_eq!(subset, &group[..90]);
         }
     }
