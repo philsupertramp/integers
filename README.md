@@ -55,6 +55,7 @@ For mini-batches use `forward_batch` / `backward_batch`. The default `Sequential
 | `tests/` | Independent dyadic regressions and public API smoke test |
 | `examples/xor.rs`, `examples/iris.rs` | XOR (built-in inputs) and Iris tabular experiment |
 | `examples/mnist/main.rs`, `examples/cifar/main.rs` | Dataset-dependent convolutional experiments |
+| `examples/cifar100.rs` | [Integer-only CIFAR-100 baseline](docs/CIFAR100.md), no Cargo features required |
 | `benches/` | Benchmark experiments |
 
 The dataset loader is **non-generic**, exported as `integers::data::dataset_loaders::{DatasetBuilder, QuantizationMethod, FileFormat}`. For an existing TSV:
@@ -91,11 +92,21 @@ The correctness and feature workflows validate default tests/doctests and all-ta
 
 ### Cargo features
 
+The CIFAR-100 example reads the official binary archive's `train.bin` and
+`test.bin` directly:
+
+```sh
+cargo run --locked --release --example cifar100 -- path/to/train.bin path/to/test.bin
+```
+
+See the [CIFAR-100 recipe](docs/CIFAR100.md) for the learning rate, dataset
+checksums, and held-out results.
+
 | Feature | Description |
 | --- | --- |
 | Default / `--no-default-features` | Core dyadic library, plain-text data loaders |
 | `parquet-support` | Arrow/Parquet support; enables `mnist_to_parquet` example |
-| `image-decode` | PNG/JPEG support; needed with Parquet for the CIFAR example |
+| `image-decode` | PNG/JPEG support; needed with Parquet for the CIFAR-10 example |
 | `bench` | Optional Criterion benchmark (`tensor_bench`) |
 
 ```sh
@@ -104,7 +115,7 @@ cargo check --locked --all-targets --features parquet-support
 cargo check --locked --all-targets --features image-decode
 cargo check --locked --all-targets --features bench
 cargo check --locked --all-targets --all-features
-# CIFAR requires both:
+# The legacy CIFAR-10 example requires both:
 cargo run --release --example cifar --features parquet-support,image-decode
 ```
 

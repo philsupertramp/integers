@@ -1,0 +1,179 @@
+# Integer-only CIFAR-100 baseline
+
+Use the [official CIFAR-100 binary archive](https://www.cs.toronto.edu/~kriz/cifar.html).
+The example reads the fine labels (100 classes) from the original planar RGB
+records. The publisher's archive MD5 is `03b5dce01913d631647c71ecec9e9cb8`.
+The extracted `train.bin` SHA-256 is
+`f31298fc616915fa142368359df1c4ca2ae984d6915ca468b998a5ec6aeebf29`.
+The extracted `test.bin` SHA-256 is
+`d8b1e6b7b3bee4020055f0699b111f60b1af1e262aeb93a0b659061746f8224a`.
+
+```sh
+cargo run --locked --release --example cifar100 -- /path/to/train.bin /path/to/test.bin
+```
+
+The default is the **adaptive** 256-unit model below, with a constant learning
+rate of **`2^-4` (0.0625)**, 25 epochs, seed 7477, batch size 32, and affine
+momentum 0.5. The optimizer averages each batch (including the partial last
+batch) before the momentum update. For validation-only runs, leave the test
+argument out or pass `-` in its place. The optional positional settings are
+`SEED EPOCHS LR_SHIFT TRAIN_PER_CLASS BACKEND WIDTH AUGMENTATION ACTIVATION EVALUATION`;
+`LR_SHIFT` means `2^-LR_SHIFT`. For example, this runs the 9,000-image
+fixed-grid screen at `2^-4`:
+
+```sh
+cargo run --locked --release --example cifar100 -- /path/to/train.bin - 1337 10 4 90 integer
+```
+
+The example holds out 50 images per fine class from the 50,000-image training
+partition with split seed `0x0123456789abcdef`. By default it trains on the
+remaining 45,000 images. Validation uses its own rounding stream and evaluates
+the same 5,000 images every time. The official test partition is opened after
+the last update and evaluated once, over all 10,000 images.
+
+## Models and arithmetic
+
+The 320 input features are centered per-channel means over 4×4 patches and
+locally normalized histograms of directed luminance gradients over 8×8 patches.
+The fixed-grid control is `Linear(320,96) → ReLU → Linear(96,100)` on the default
+`Sequential` backend. The integer models train on raw logits using the integer cross-entropy
+from [#68](https://github.com/philsupertramp/integers/pull/68), with no separate
+Softmax layer. Features and initial affine parameters use 12 fractional bits.
+The fixed-grid control also uses 12 fractional bits for its activations, and
+stochastically requantizes loss gradients to 16 fractional bits before backward
+to give the batch accumulator headroom. Weight initialization and
+reporting use floats; feature extraction, loss, forward, backward and optimizer
+math are integer-only under [ADR-002](ARCHITECTURE_DECISIONS.md#adr-002--integer-training-arithmetic-boundary).
+
+The default classifier is `Affine(320,256) → LayerNorm → ReLU → Affine(256,100)`.
+The `adaptive` backend uses [#68](https://github.com/philsupertramp/integers/pull/68)'s
+integer `Affine` layers with adaptive 32-bit scales and late rounding, and its
+integer `Norm::layer` between the hidden affine layer and ReLU.
+Both operators are already compiled on `master` with default features.
+The `fp32` backend matches either topology according to the given settings.
+The default training augmentation `crop` reflection-pads by four pixels,
+then takes a random crop and flips horizontally with probability 1/2. `flip`
+uses horizontal reflection alone; `plain` disables augmentation. The default
+`mirror` evaluation compares the sum of original and
+horizontally reflected logits, aligning the integer logits before summing.
+Validation and test never consume the training augmentation stream.
+Selecting `integer` defaults to the fixed-grid control. `adaptive` and `fp32`
+default to the wider recipe. To run the original FP32 control, specify
+`96 plain relu single` explicitly.
+
+## Learning-rate screen
+
+Ten epochs on 90 training images per class, with 5,000 held-out validation
+images. Balanced chance accuracy is **1.00%**. The official test file was not
+passed during the screen.
+
+| Constant rate | Seed 1337 | Seed 2027 |
+| --- | ---: | ---: |
+| `2^-2` | 19.84% | 19.26% |
+| `2^-3` | 22.88% | 23.38% |
+| **`2^-4`** | **23.18%** | **23.74%** |
+| `2^-5` | 20.80% | 21.00% |
+
+## Full held-out results: fixed-grid control and matched FP32
+
+The full run used 450 training images per class, with 15 epochs at the frozen
+rate and three fresh seeds. Top-1 accuracy:
+
+| Seed | Integer validation at init | Integer validation at epoch 15 | Integer test | FP32 test |
+| --- | ---: | ---: | ---: | ---: |
+| 4242 | 0.72% | 32.72% | 3,235/10,000 (32.35%) | 3,234/10,000 (32.34%) |
+| 5151 | 1.12% | 32.76% | 3,149/10,000 (31.49%) | 3,139/10,000 (31.39%) |
+| 6262 | 1.00% | 31.74% | 3,125/10,000 (31.25%) | 3,124/10,000 (31.24%) |
+
+Mean official test accuracy was **31.70% integer** and **31.66% FP32**. This
+small difference is not evidence that integer arithmetic is more accurate.
+The low absolute accuracy of both backends limits the claim to parity for
+this small classifier. FP32 uses the same quantized input features, decoded
+initial weights, training order, batch size, momentum, and epoch budget. Its
+forward, max-shifted cross-entropy, gradients, and updates are independently
+implemented in FP32.
+
+At seed 4242, the neighboring integer rates `2^-3` and `2^-5` reached **30.84%**
+and **31.92%** on validation at epoch 15, versus **32.72%** at `2^-4`. Both
+neighboring runs were validation-only.
+
+Reproduce the final evaluation with:
+
+```sh
+cargo build --locked --release --example cifar100
+for seed in 4242 5151 6262; do
+  for backend in integer fp32; do
+    target/release/examples/cifar100 /path/to/train.bin /path/to/test.bin \
+      "$seed" 15 4 450 "$backend" 96 plain relu
+  done
+done
+```
+
+The full integer control runs used `cd72231` (based on `master` at `49d471e`), Rust 1.95.0
+on x86_64 Linux (Intel Core i9-13900HX), Cargo's release profile, and no
+additional compiler flags or Cargo features. Each official-test run took
+196.8–196.9 seconds end to end and used about 127 MiB peak process RSS under
+the concurrent local workload. A two-epoch validation run on 9,000 training
+images reproduced the same training counts, loss and validation counts after
+the fixed-size chunk change for Rust 1.100 Clippy (`7f828bd`).
+
+## Wider adaptive candidate
+
+Changing the affine arithmetic alone did not remove the fixed-grid control's
+accuracy ceiling. Without normalization or augmentation, the adaptive backend
+at seed 1337 reached 32.00% validation with 96 units and 15 epochs at `2^-4`.
+With 256 units and 20 epochs it reached 33.50% at `2^-4` and 31.52% at `2^-3`.
+Adding horizontal flips to the `2^-4` run, at the same seed and budget, raised
+its validation accuracy to 35.30% (+1.80 percentage points). These runs used
+all 45,000 training and 5,000 validation rows; no official test data was evaluated.
+
+The development screen used only the training partition. At seed 2027 the
+256-unit FP32 model with layer normalization and crop/flip reached 38.10%
+validation accuracy after 25 epochs at `2^-4`, versus 37.66% at `2^-5`
+(single-view evaluation). A separate matched, flip-only comparison with the
+same width and normalization at `2^-5` after 20 epochs reached **38.06%
+adaptive integer vs 37.22% FP32** on validation. That single-seed result
+does not establish an accuracy advantage.
+
+Before the holdout runs, the candidate was fixed at width 256, 25 epochs,
+constant `2^-4`, crop/flip, layer normalization and mirror evaluation.
+The confirmation pairs the adaptive integer backend and FP32 at each fresh
+seed. A neighboring-rate run at `2^-5` is validation-only.
+
+```sh
+cargo build --locked --release --example cifar100
+for seed in 7477 8581 9697; do
+  for backend in adaptive fp32; do
+    target/release/examples/cifar100 /path/to/train.bin /path/to/test.bin \
+      "$seed" 25 4 450 "$backend" 256 crop layer-norm mirror
+  done
+done
+target/release/examples/cifar100 /path/to/train.bin - \
+  7477 25 5 450 adaptive 256 crop layer-norm mirror
+```
+
+The official test partition was previously used for the fixed-grid control.
+The wider candidate's settings came from validation runs; the new seed set
+does not make the official images a new independent dataset.
+
+| Seed | Adaptive validation, epoch 25 | Adaptive integer test | Matched FP32 test |
+| --- | ---: | ---: | ---: |
+| 7477 | 38.22% | 3,717/10,000 (37.17%) | 3,717/10,000 (37.17%) |
+| 8581 | 38.88% | 3,840/10,000 (38.40%) | 3,853/10,000 (38.53%) |
+| 9697 | 38.82% | 3,775/10,000 (37.75%) | 3,794/10,000 (37.94%) |
+
+Mean official test accuracy was **37.77% adaptive integer** and **37.88% FP32**.
+The integer result improved by **6.08 percentage points** over the original
+integer control across the two seed sets (not a paired comparison between
+recipes). Each wider run predicted all 100 classes. For seed 7477, halving the
+rate to `2^-5` gave **37.86% validation** vs **38.22%** at `2^-4`. At `2^-4`
+the three integer endpoint losses were 2.4438–2.4471. These runs support a
+constant rate for this recipe and budget; the modest absolute accuracy and
+small test gap do not establish parity for larger architectures.
+
+The wider runs used the exercise code in `9348421`, built with `--release
+--no-default-features` on the same Rust 1.95.0 and host. The three adaptive
+runs took 1,784–1,788 seconds and used about 280 MiB peak process RSS. The
+FP32 runs took about 229 seconds and used about 274 MiB. Runs were concurrent,
+with adaptive pinned to performance cores and FP32 pinned to efficiency cores.
+These are observed run times on this host rather than a controlled speed ratio.
