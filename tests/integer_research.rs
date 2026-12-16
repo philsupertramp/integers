@@ -1,7 +1,7 @@
 use integers::{
     Dyadic, Tensor,
     nn::{Module, Sequential, research::*},
-    rng::seed_rng,
+    rng::{rng_next, seed_rng},
 };
 
 fn t(v: &[i32], s: u32, shape: &[usize]) -> Tensor {
@@ -45,6 +45,60 @@ fn reduce_before_rounding() {
     c.backward_batch(&x);
     c.update(0);
     close(&c.weights(), &[-0.1875], 0.);
+}
+
+#[test]
+fn shared_scale_convolution_matches_equivalent_wide_fallback() {
+    let input_shape = [3, 2, 5, 6];
+    let gradient_shape = [3, 3, 3, 5];
+    for (scale, magnitude, weight_magnitude, rounding) in [
+        (7, 620, 620, None),
+        (7, 620, 620, Some(9)),
+        (29, i32::MAX, 83, None), // a row needs several i64 partial dots
+        (0, i32::MAX, i32::MAX, None), // original saturation fallback
+    ] {
+        let coefficients = |len, magnitude| {
+            std::iter::once(0)
+                .chain((1..len).map(|i| {
+                    if i % 2 == 0 {
+                        magnitude - i
+                    } else {
+                        i - magnitude
+                    }
+                }))
+                .collect::<Vec<i32>>()
+        };
+        let weights = t(&coefficients(36, weight_magnitude), scale, &[3, 2, 3, 2]);
+        let bias = t(&[2, -3, 11], 11, &[3]);
+        let x = t(&coefficients(180, magnitude), scale, &input_shape);
+        let upstream = t(&coefficients(135, magnitude), scale, &gradient_shape);
+        let run = |input: &Tensor, grad: &Tensor| {
+            let mut layer = Affine::conv2d(weights.clone(), bias.clone(), Precision::Adaptive(32))
+                .with_momentum(1, 1);
+            if let Some(shift) = rounding {
+                layer = layer.round_products(shift);
+            }
+            seed_rng(7477);
+            let mut outputs = Vec::new();
+            for _ in 0..2 {
+                layer.zero_grad();
+                let y = layer.forward_batch(input);
+                let dx = layer.backward_batch(grad);
+                assert_eq!(y.shape, gradient_shape);
+                assert_eq!(dx.shape, input_shape);
+                layer.update(4);
+                outputs.push((y.data, dx.data, layer.weights().data, layer.biases().data));
+            }
+            (outputs, rng_next())
+        };
+        let mut mixed_x = x.clone();
+        let mut mixed_grad = upstream.clone();
+        // A zero at s=30 forces coarser values with magnitude >2 to stay
+        // heterogeneous without changing any represented number.
+        mixed_x.data[0].s = 30;
+        mixed_grad.data[0].s = 30;
+        assert_eq!(run(&x, &upstream), run(&mixed_x, &mixed_grad));
+    }
 }
 #[test]
 fn softmax_constant_upstream_has_zero_gradient() {
