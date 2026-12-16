@@ -1,0 +1,93 @@
+# Integer-only CIFAR-100 baseline
+
+Use the [official CIFAR-100 binary archive](https://www.cs.toronto.edu/~kriz/cifar.html).
+The example reads the fine labels (100 classes) from the original planar RGB
+records. The publisher's archive MD5 is `03b5dce01913d631647c71ecec9e9cb8`.
+The extracted `train.bin` SHA-256 is
+`f31298fc616915fa142368359df1c4ca2ae984d6915ca468b998a5ec6aeebf29`.
+The extracted `test.bin` SHA-256 is
+`d8b1e6b7b3bee4020055f0699b111f60b1af1e262aeb93a0b659061746f8224a`.
+
+```sh
+cargo run --locked --release --example cifar100 -- /path/to/train.bin /path/to/test.bin
+```
+
+The default is a constant learning rate of **`2^-4` (0.0625)**, 15 epochs,
+seed 1337, batch size 32, and momentum 0.5. As in the rest of the library, the
+optimizer averages each batch (including the partial last batch) before the
+momentum update. For validation-only runs, leave the test argument out or pass
+`-` in its place. The optional positional settings after the test argument are
+`SEED EPOCHS LR_SHIFT TRAIN_PER_CLASS`; `LR_SHIFT` means `2^-LR_SHIFT`. For
+example, this runs the 9,000-image screen at `2^-4`:
+
+```sh
+cargo run --locked --release --example cifar100 -- /path/to/train.bin - 1337 10 4 90
+```
+
+The example holds out 50 images per fine class from the 50,000-image training
+partition with split seed `0x0123456789abcdef`. By default it trains on the
+remaining 45,000 images. Validation uses its own rounding stream and evaluates
+the same 5,000 images every time. The official test partition is opened after
+the last update and evaluated once, over all 10,000 images.
+
+## Model and arithmetic
+
+The 320 input features are centered per-channel means over 4×4 patches and
+locally normalized histograms of directed luminance gradients over 8×8 patches.
+The classifier is `Linear(320,96) → ReLU → Linear(96,100)` on the default
+`Sequential` backend. It trains on raw logits using the integer cross-entropy
+from [#68](https://github.com/philsupertramp/integers/pull/68), with no separate
+Softmax layer. Features, parameters and activations use 12 fractional bits.
+The loss gradient is stochastically requantized to 16 fractional bits before
+backward to give the batch accumulator headroom. Weight initialization and
+reporting use floats; feature extraction, loss, forward, backward and optimizer
+math are integer-only under [ADR-002](ARCHITECTURE_DECISIONS.md#adr-002--integer-training-arithmetic-boundary).
+
+## Learning-rate screen
+
+Ten epochs on 90 training images per class, with 5,000 held-out validation
+images. Balanced chance accuracy is **1.00%**. The official test file was not
+passed during the screen.
+
+| Constant rate | Seed 1337 | Seed 2027 |
+| --- | ---: | ---: |
+| `2^-2` | 19.84% | 19.26% |
+| `2^-3` | 22.88% | 23.38% |
+| **`2^-4`** | **23.18%** | **23.74%** |
+| `2^-5` | 20.80% | 21.00% |
+
+## Full held-out results
+
+The full run used 450 training images per class, with 15 epochs at the frozen
+rate and three fresh seeds. Top-1 accuracy:
+
+| Seed | Validation at init | Validation at epoch 5 | Validation at epoch 15 | Official test |
+| --- | ---: | ---: | ---: | ---: |
+| 4242 | 0.72% | 29.34% | 32.72% | 3,235/10,000 (32.35%) |
+| 5151 | 1.12% | 29.80% | 32.76% | 3,149/10,000 (31.49%) |
+| 6262 | 1.00% | 29.36% | 31.74% | 3,125/10,000 (31.25%) |
+
+Mean official test accuracy was **31.70%**, and each run predicted all
+100 classes on the test set. At seed 4242, the neighboring rates `2^-3`
+and `2^-5` reached **30.84%** and **31.92%** on validation at epoch 15,
+respectively, versus **32.72%** at `2^-4`. Both neighboring runs were
+validation-only. This is a stable baseline for this feature extractor, model,
+and training budget; it does not establish a universal learning rate or an
+accuracy advantage over a matched floating-point model.
+
+Reproduce the final evaluation with:
+
+```sh
+cargo build --locked --release --example cifar100
+for seed in 4242 5151 6262; do
+  target/release/examples/cifar100 /path/to/train.bin /path/to/test.bin "$seed"
+done
+```
+
+The full runs used `cd72231` (based on `master` at `49d471e`), Rust 1.95.0
+on x86_64 Linux (Intel Core i9-13900HX), Cargo's release profile, and no
+additional compiler flags or Cargo features. Each official-test run took
+196.8–196.9 seconds end to end and used about 127 MiB peak process RSS under
+the concurrent local workload. A two-epoch validation run on 9,000 training
+images reproduced the same training counts, loss and validation counts after
+the fixed-size chunk change for Rust 1.100 Clippy (`7f828bd`).
