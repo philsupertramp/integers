@@ -1,4 +1,5 @@
 use super::*;
+mod conv_kernel;
 
 // Q60 accumulated gradients, one independently scaled velocity block per output.
 pub(super) struct Params {
@@ -179,16 +180,27 @@ impl Module for Affine {
     fn forward_batch(&mut self, input: &Tensor) -> Tensor {
         check(input);
         let map = Map::new(&input.shape, &self.w.value.shape);
-        let x = lift(input);
-        let w = self.w.value.lift();
-        let b = self.b.value.lift();
-        let area: usize = map.shape[2..].iter().product();
-        let mut y: Vec<_> = (0..map.n * map.o * area)
-            .map(|i| b[i / area % map.o] << 30)
-            .collect();
-        map.each(|i, k, j| y[j] = y[j].saturating_add(self.product(x[i], w[k])));
+        let shared = Block::exact(input);
+        let fast = if self.early.is_none() && self.w.value.shape.len() == 4 {
+            shared
+                .as_ref()
+                .and_then(|x| conv_kernel::forward(&map, x, &self.w.value, &self.b.value))
+        } else {
+            None
+        };
+        let y = fast.unwrap_or_else(|| {
+            let x = lift(input);
+            let w = self.w.value.lift();
+            let b = self.b.value.lift();
+            let area: usize = map.shape[2..].iter().product();
+            let mut y: Vec<_> = (0..map.n * map.o * area)
+                .map(|i| b[i / area % map.o] << 30)
+                .collect();
+            map.each(|i, k, j| y[j] = y[j].saturating_add(self.product(x[i], w[k])));
+            y
+        });
         self.cache = Some(
-            Block::exact(input)
+            shared
                 .map(Cache::Shared)
                 .unwrap_or_else(|| Cache::Mixed(input.clone())),
         );
@@ -196,19 +208,34 @@ impl Module for Affine {
     }
     fn backward_batch(&mut self, g: &Tensor) -> Tensor {
         check(g);
-        let (shape, x) = match self.cache.as_ref().expect("forward before backward") {
-            Cache::Shared(b) => (&b.shape, b.lift()),
-            Cache::Mixed(t) => (&t.shape, lift(t)),
+        let cache = self.cache.as_ref().expect("forward before backward");
+        let shape = match cache {
+            Cache::Shared(b) => &b.shape,
+            Cache::Mixed(t) => &t.shape,
         };
         let map = Map::new(shape, &self.w.value.shape);
         assert_eq!(map.shape, g.shape);
-        let w = self.w.value.lift();
         let dy = lift(g);
-        let mut dx = vec![0i128; x.len()];
-        let mut dw = vec![0i128; w.len()];
-        map.each(|i, k, j| {
-            dx[i] = dx[i].saturating_add(self.product(dy[j], w[k]));
-            dw[k] = dw[k].saturating_add(self.product(dy[j], x[i]));
+        let fast = match cache {
+            Cache::Shared(x) if self.early.is_none() && self.w.value.shape.len() == 4 => {
+                Block::exact(g)
+                    .and_then(|grad| conv_kernel::backward(&map, x, &self.w.value, &grad))
+            }
+            _ => None,
+        };
+        let (dx, dw) = fast.unwrap_or_else(|| {
+            let x = match cache {
+                Cache::Shared(b) => b.lift(),
+                Cache::Mixed(t) => lift(t),
+            };
+            let w = self.w.value.lift();
+            let mut dx = vec![0i128; x.len()];
+            let mut dw = vec![0i128; w.len()];
+            map.each(|i, k, j| {
+                dx[i] = dx[i].saturating_add(self.product(dy[j], w[k]));
+                dw[k] = dw[k].saturating_add(self.product(dy[j], x[i]));
+            });
+            (dx, dw)
         });
         for (a, b) in self.w.grad.iter_mut().zip(dw) {
             *a = a.saturating_add(b)
