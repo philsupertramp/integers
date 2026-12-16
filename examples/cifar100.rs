@@ -30,9 +30,35 @@ const FEATURES: usize = COLOR_FEATURES + EDGE_BINS * EDGE_GRID.pow(2);
 const SHIFT: u32 = 12;
 const UNIT: i32 = 1 << SHIFT;
 const BATCH: usize = 32;
-const EPOCHS: usize = 15;
 const LR_SHIFT: u32 = 4;
 const SPLIT_SEED: u64 = 0x0123_4567_89ab_cdef;
+
+struct Recipe {
+    seed: u64,
+    epochs: usize,
+    width: usize,
+    augmentation: &'static str,
+    activation: &'static str,
+    evaluation: &'static str,
+}
+
+const CONTROL: Recipe = Recipe {
+    seed: 1337,
+    epochs: 15,
+    width: 96,
+    augmentation: "plain",
+    activation: "relu",
+    evaluation: "single",
+};
+
+const WIDER: Recipe = Recipe {
+    seed: 7477,
+    epochs: 25,
+    width: 256,
+    augmentation: "crop",
+    activation: "layer-norm",
+    evaluation: "mirror",
+};
 
 struct Dataset {
     features: Vec<Dyadic>,
@@ -374,13 +400,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .into(),
         );
     }
-    let seed: u64 = args.get(2).map_or(Ok(1337), |arg| arg.parse())?;
-    let epochs: usize = args.get(3).map_or(Ok(EPOCHS), |arg| arg.parse())?;
+    let backend = args.get(6).map_or("integer", String::as_str);
+    let recipe = if backend == "integer" { CONTROL } else { WIDER };
+    let seed: u64 = args.get(2).map_or(Ok(recipe.seed), |arg| arg.parse())?;
+    let epochs: usize = args.get(3).map_or(Ok(recipe.epochs), |arg| arg.parse())?;
     let lr_shift: u32 = args.get(4).map_or(Ok(LR_SHIFT), |arg| arg.parse())?;
     let train_per_class: usize = args.get(5).map_or(Ok(450), |arg| arg.parse())?;
-    let backend = args.get(6).map_or("integer", String::as_str);
-    let width: usize = args.get(7).map_or(Ok(96), |arg| arg.parse())?;
-    let augmentation = args.get(8).map_or("plain", String::as_str);
+    let width: usize = args.get(7).map_or(Ok(recipe.width), |arg| arg.parse())?;
+    let augmentation = args.get(8).map_or(recipe.augmentation, String::as_str);
     if seed == 0
         || epochs == 0
         || lr_shift > 16
@@ -397,13 +424,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "crop" => Augmentation::Crop(XorShift64::new(seed.rotate_left(17))),
         _ => return Err("augmentation must be plain, flip, or crop".into()),
     };
-    let activation = args.get(9).map_or("relu", String::as_str);
+    let activation = args.get(9).map_or(recipe.activation, String::as_str);
     let layer_norm = match activation {
         "relu" => false,
         "layer-norm" => true,
         _ => return Err("activation must be relu or layer-norm".into()),
     };
-    let evaluation = args.get(10).map_or("single", String::as_str);
+    let evaluation = args.get(10).map_or(recipe.evaluation, String::as_str);
     let mirror = match evaluation {
         "single" => false,
         "mirror" => true,

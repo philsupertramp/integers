@@ -54,6 +54,9 @@ Optional training augmentation is `flip` (horizontal reflection) or `crop`
 probability 1/2). `mirror` evaluation compares the sum of original and
 horizontally reflected logits, aligning the integer logits before summing.
 Validation and test never consume the training augmentation stream.
+Selecting `adaptive` or `fp32` defaults to the width, augmentation, hidden
+layer and evaluation settings of the wider recipe. To run the original
+FP32 control, specify `96 plain relu single` explicitly.
 
 ## Learning-rate screen
 
@@ -124,10 +127,15 @@ all 45,000 training and 5,000 validation rows; no official test data was evaluat
 The development screen used only the training partition. At seed 2027 the
 256-unit FP32 model with layer normalization and crop/flip reached 38.10%
 validation accuracy after 25 epochs at `2^-4`, versus 37.66% at `2^-5`
-(single-view evaluation). Before the holdout runs, the candidate was fixed
-at width 256, 25 epochs, constant `2^-4`, crop/flip, layer normalization and
-mirror evaluation. The confirmation pairs the adaptive integer backend and
-FP32 at each fresh seed. A neighboring-rate run at `2^-5` is validation-only.
+(single-view evaluation). A separate matched, flip-only comparison with the
+same width and normalization at `2^-5` after 20 epochs reached **38.06%
+adaptive integer vs 37.22% FP32** on validation. That single-seed result
+does not establish an accuracy advantage.
+
+Before the holdout runs, the candidate was fixed at width 256, 25 epochs,
+constant `2^-4`, crop/flip, layer normalization and mirror evaluation.
+The confirmation pairs the adaptive integer backend and FP32 at each fresh
+seed. A neighboring-rate run at `2^-5` is validation-only.
 
 ```sh
 cargo build --locked --release --example cifar100
