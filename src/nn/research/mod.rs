@@ -190,9 +190,10 @@ pub fn mse_gradient(scores: &Tensor, targets: &Tensor) -> Tensor {
     Block::pack(&delta, 30, &scores.shape, Precision::Adaptive(32)).tensor()
 }
 
-/// Identity shortcut around a shape-preserving integer Sequential.
+/// Identity or projected shortcut around an integer Sequential.
 pub struct Residual {
     body: Sequential,
+    projection: Option<Sequential>,
 }
 impl Residual {
     pub fn new(body: Sequential) -> Self {
@@ -201,7 +202,22 @@ impl Residual {
                 .iter()
                 .all(|l| l.training_arithmetic() == TrainingArithmetic::IntegerOnly)
         );
-        Self { body }
+        Self {
+            body,
+            projection: None,
+        }
+    }
+    /// Train both paths on the same input. Their output shapes must match.
+    pub fn with_projection(body: Sequential, projection: Sequential) -> Self {
+        let mut block = Self::new(body);
+        assert!(
+            projection
+                .layers
+                .iter()
+                .all(|l| l.training_arithmetic() == TrainingArithmetic::IntegerOnly)
+        );
+        block.projection = Some(projection);
+        block
     }
 }
 fn sum(a: &Tensor, b: Tensor) -> Tensor {
@@ -218,18 +234,35 @@ fn sum(a: &Tensor, b: Tensor) -> Tensor {
 impl Module for Residual {
     common!();
     fn forward_batch(&mut self, x: &Tensor) -> Tensor {
-        sum(x, self.body.forward_batch(x))
+        let y = self.body.forward_batch(x);
+        match &mut self.projection {
+            Some(p) => sum(&p.forward_batch(x), y),
+            None => sum(x, y),
+        }
     }
     fn backward_batch(&mut self, g: &Tensor) -> Tensor {
-        sum(g, self.body.backward_batch_with_input_grad(g))
+        let dx = self.body.backward_batch_with_input_grad(g);
+        match &mut self.projection {
+            Some(p) => sum(&p.backward_batch_with_input_grad(g), dx),
+            None => sum(g, dx),
+        }
     }
     fn update(&mut self, lr: u32) {
-        self.body.update(lr)
+        self.body.update(lr);
+        if let Some(p) = &mut self.projection {
+            p.update(lr);
+        }
     }
     fn zero_grad(&mut self) {
-        self.body.zero_grad()
+        self.body.zero_grad();
+        if let Some(p) = &mut self.projection {
+            p.zero_grad();
+        }
     }
     fn set_training(&mut self, t: bool) {
-        self.body.set_training(t)
+        self.body.set_training(t);
+        if let Some(p) = &mut self.projection {
+            p.set_training(t);
+        }
     }
 }

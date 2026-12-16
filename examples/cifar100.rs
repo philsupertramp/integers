@@ -74,6 +74,17 @@ const SPATIAL: Recipe = Recipe {
     evaluation: "single",
 };
 
+fn resnet_shift(epoch: usize) -> u32 {
+    match epoch {
+        1..=5 => 8 - epoch as u32,
+        6..=100 => 3,
+        101..=150 => 6,
+        151..=180 => 9,
+        181..=200 => 12,
+        _ => panic!("schedule requires epochs 1..=200"),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputKind {
     Features,
@@ -443,13 +454,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     if args.is_empty() || args.len() > 11 {
         return Err(
-            "usage: cifar100 [--architecture mlp|residual|residual-deep|bottleneck|plain-spatial] TRAIN.bin [TEST.bin|-] [SEED] [EPOCHS] [LR_SHIFT] [TRAIN_PER_CLASS] [integer|adaptive|fp32] [WIDTH] [plain|flip|crop] [relu|layer-norm|batch-norm] [single|mirror]"
+            "usage: cifar100 [--architecture mlp|resnet20|residual|residual-deep|bottleneck|plain-spatial] TRAIN.bin [TEST.bin|-] [SEED] [EPOCHS] [LR_SHIFT|step200] [TRAIN_PER_CLASS] [integer|adaptive|fp32] [WIDTH] [plain|flip|crop] [relu|layer-norm|batch-norm] [single|mirror]"
                 .into(),
         );
     }
     let backend = args.get(6).map_or("adaptive", String::as_str);
     let spatial = match architecture {
         "mlp" => None,
+        "resnet20" => Some(CifarArchitecture::ResNet20),
         "residual" => Some(CifarArchitecture::Residual),
         "residual-deep" => Some(CifarArchitecture::DeepResidual),
         "bottleneck" => Some(CifarArchitecture::Bottleneck),
@@ -457,6 +469,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("unknown CIFAR-100 architecture".into()),
     };
     let recipe = match (spatial, backend) {
+        (Some(CifarArchitecture::ResNet20), "adaptive" | "fp32") => Recipe {
+            width: 16,
+            epochs: 25,
+            ..SPATIAL
+        },
         (Some(_), "adaptive" | "fp32") => SPATIAL,
         (Some(_), _) => {
             return Err("spatial architectures require the adaptive or fp32 backend".into());
@@ -466,7 +483,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let seed: u64 = args.get(2).map_or(Ok(recipe.seed), |arg| arg.parse())?;
     let epochs: usize = args.get(3).map_or(Ok(recipe.epochs), |arg| arg.parse())?;
-    let lr_shift: u32 = args.get(4).map_or(Ok(LR_SHIFT), |arg| arg.parse())?;
+    let scheduled = args.get(4).is_some_and(|s| s == "step200");
+    let lr_shift: u32 = if scheduled {
+        if epochs > 200 {
+            return Err("step200 supports at most 200 epochs".into());
+        }
+        resnet_shift(1)
+    } else {
+        args.get(4).map_or(Ok(LR_SHIFT), |arg| arg.parse())?
+    };
     let train_per_class: usize = args.get(5).map_or(Ok(450), |arg| arg.parse())?;
     let width: usize = args.get(7).map_or(Ok(recipe.width), |arg| arg.parse())?;
     let augmentation = args.get(8).map_or(recipe.augmentation, String::as_str);
@@ -527,14 +552,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let (mut order, validation) = split(&train.labels, train_per_class);
     let mut shuffle_rng = XorShift64::new(seed.rotate_left(32));
+    let rate = if scheduled {
+        "step200".to_owned()
+    } else {
+        format!("2^-{lr_shift}")
+    };
     println!(
-        "architecture={architecture} backend={backend} width={width} augmentation={augmentation} activation={activation} evaluation={evaluation} seed={seed} epochs={epochs} lr=2^-{lr_shift} batch={BATCH} train={} validation={}",
+        "architecture={architecture} backend={backend} width={width} augmentation={augmentation} activation={activation} evaluation={evaluation} seed={seed} epochs={epochs} lr={rate} batch={BATCH} train={} validation={}",
         order.len(),
         validation.len()
     );
     print!("epoch=0 ");
     evaluate(&mut model, &train, &validation, "validation", mirror);
     for epoch in 1..=epochs {
+        let lr_shift = if scheduled {
+            resnet_shift(epoch)
+        } else {
+            lr_shift
+        };
         shuffle(&mut order, &mut shuffle_rng);
         let mut correct = 0;
         let mut loss_sum = 0.0;
@@ -551,6 +586,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             loss_sum / order.len() as f64,
             start.elapsed().as_secs_f64()
         );
+        if scheduled {
+            print!("lr=2^-{lr_shift} ");
+        }
         evaluate(&mut model, &train, &validation, "validation", mirror);
     }
     drop(train);
@@ -571,6 +609,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn step200_uses_one_based_epoch_boundaries() {
+        assert_eq!(
+            [1, 2, 3, 4, 5, 6, 100, 101, 150, 151, 180, 181, 200].map(resnet_shift),
+            [7, 6, 5, 4, 3, 3, 3, 6, 6, 9, 9, 12, 12]
+        );
+    }
 
     #[test]
     fn adaptive_and_fp32_backends_learn_the_same_separable_batch() {

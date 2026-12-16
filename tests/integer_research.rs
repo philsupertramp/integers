@@ -18,6 +18,27 @@ fn close(x: &Tensor, expected: &[f64], tol: f64) {
     }
 }
 #[test]
+fn projected_residual_sums_both_jacobians_and_updates_both_paths() {
+    let path = |weights: &[i32]| {
+        let mut net = Sequential::new();
+        // Q3 parameters represent every update in this fixture exactly.
+        net.add(Affine::linear(
+            t(weights, 3, &[1, 2]),
+            t(&[0], 3, &[1]),
+            Precision::Fixed(12),
+        ));
+        net
+    };
+    let mut block = Residual::with_projection(path(&[16, -8]), path(&[-8, 24]));
+    let x = t(&[2, -1], 0, &[1, 2]);
+    close(&block.forward_batch(&x), &[0.], 0.);
+    close(&block.backward_batch(&t(&[1], 1, &[1, 1])), &[0.5, 1.], 0.);
+    block.update(2);
+    // Both paths change by -lr * dy * (x.x + 1).
+    close(&block.forward_batch(&x), &[-1.5], 0.);
+}
+
+#[test]
 fn adaptive_mse_selects_scale_after_subtraction() {
     // Both operands fit Q30 but the first difference (-2.25) does not.
     let scores = t(&[-(5 << 28), 1 << 29], 30, &[1, 2]);

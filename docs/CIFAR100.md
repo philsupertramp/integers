@@ -193,8 +193,9 @@ and logits cross-entropy, with no Cargo feature gates.
 | `residual-deep` | Two of those residual blocks |
 | `bottleneck` | One residual block with 1×1 reduction, 3×3 convolution at half width, and 1×1 expansion |
 | `plain-spatial` | The `residual` layers with the shortcut additions removed |
+| `resnet20` | Three basic blocks per stage, projected transitions and global average pooling (details below) |
 
-Use the leading model selector before the dataset path. The default spatial
+Use the leading model selector before the dataset path. The compact models' default
 settings are width 12, 15 epochs, constant `2^-4`, crop/flip, BatchNorm,
 and single-view evaluation. `--architecture mlp` selects the original dense
 control. To repeat the short paired Rust run:
@@ -208,6 +209,42 @@ for arch in residual plain-spatial; do
   done
 done
 ```
+
+### CIFAR ResNet-20 experiment
+
+`--architecture resnet20` defaults to width 16 and 25 epochs at constant
+`2^-4`. Unlike the compact models, its padded 3×3 stem preserves 32×32
+resolution. Each stage has three two-convolution blocks. The first block
+in stages two and three downsamples to 16×16 and 8×8 respectively, using
+a learned stride-two 1×1 convolution and BatchNorm on the shortcut. The
+main path samples even rows and columns after the first padded convolution
+and before normalization. This computes unused sites too; the runner is
+a correctness baseline for future strided kernels.
+
+The classifier averages each final 8×8 channel before the 100-way linear
+layer. The integer mean sums in Q30 and divides by 64 with a single
+nearest rounding (ties away from zero) at the finest fitting scale up to
+Q30. Backward distributes each gradient over 64 sites with the same rule.
+
+Use `step200` instead of a numeric learning-rate shift to test the schedule
+on either backend. Epochs 1–5 use shifts 7, 6, 5, 4, 3 respectively; epochs
+6–100, 101–150, 151–180 and 181–200 use shifts 3, 6, 9 and 12. Shorter runs
+use a prefix of the schedule. Affine momentum stays at 0.5, with the same
+batch size, augmentation and loss as the compact control.
+
+```sh
+cargo build --locked --release --example cifar100
+for backend in adaptive fp32; do
+  target/release/examples/cifar100 --architecture resnet20 /path/to/train.bin - \
+    2027 5 step200 450 "$backend" 16 crop batch-norm single
+done
+```
+
+For the full schedule replace `5 step200` with `200 step200`. For a matched
+constant-rate comparison use `200 4`. Measure fine-label top-1 on the
+5,000 validation images before selecting a recipe for official testing.
+
+### Compact model checks
 
 Both Rust backends use the same decoded initial parameters, augmentation,
 ordering, and minibatches. Seed 7477, 1,200 training images (12 per class),

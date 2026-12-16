@@ -482,7 +482,94 @@ impl Module for Pad2D {
     fn zero_grad(&mut self) {}
 }
 
+// Sampling before BatchNorm implements stride two on the preceding convolution.
+struct Stride2(usize);
+impl Module for Stride2 {
+    fn training_arithmetic(&self) -> TrainingArithmetic {
+        TrainingArithmetic::IntegerOnly
+    }
+    fn name(&self) -> &'static str {
+        "Stride2"
+    }
+    fn forward(&mut self, x: &TensorView) -> Tensor {
+        let s = self.0;
+        assert_eq!(x.shape, [x.shape[0], s, s]);
+        let data = x
+            .data
+            .chunks_exact(s)
+            .step_by(2)
+            .flat_map(|row| row.iter().step_by(2).copied())
+            .collect();
+        Tensor::from_vec(data, vec![x.shape[0], s / 2, s / 2])
+    }
+    fn backward(&mut self, g: &TensorView) -> Tensor {
+        let s = self.0;
+        assert_eq!(g.shape, [g.shape[0], s / 2, s / 2]);
+        let mut dx = vec![Dyadic::new(0, 0); g.data.len() * 4];
+        for (dst, src) in dx.chunks_exact_mut(2 * s).zip(g.data.chunks_exact(s / 2)) {
+            for (slot, &v) in dst.iter_mut().step_by(2).zip(src) {
+                *slot = v;
+            }
+        }
+        Tensor::from_vec(dx, vec![g.shape[0], s, s])
+    }
+    fn update(&mut self, _: u32) {}
+    fn zero_grad(&mut self) {}
+}
+
+struct GlobalMean8;
+impl GlobalMean8 {
+    // Sum at Q30, then divide by 64 by interpreting the sum at Q36.
+    // Round once, nearest with ties away from zero, at the finest fitting scale.
+    fn divide64(values: &[Dyadic]) -> Dyadic {
+        let sum: i128 = values.iter().map(|d| i128::from(d.v) << (30 - d.s)).sum();
+        let mut shift = 6;
+        loop {
+            let v = sum.signum() * ((sum.abs() + (1i128 << (shift - 1))) >> shift);
+            if let Ok(v) = i32::try_from(v) {
+                return Dyadic::new(v, 36 - shift);
+            }
+            shift += 1;
+        }
+    }
+}
+impl Module for GlobalMean8 {
+    fn training_arithmetic(&self) -> TrainingArithmetic {
+        TrainingArithmetic::IntegerOnly
+    }
+    fn name(&self) -> &'static str {
+        "GlobalMean8"
+    }
+    fn forward(&mut self, x: &TensorView) -> Tensor {
+        assert_eq!(x.shape, [x.shape[0], 8, 8]);
+        Tensor::from_vec(
+            x.data
+                .as_chunks::<64>()
+                .0
+                .iter()
+                .map(|c| Self::divide64(c))
+                .collect(),
+            vec![x.shape[0]],
+        )
+    }
+    fn backward(&mut self, g: &TensorView) -> Tensor {
+        assert_eq!(g.shape.len(), 1);
+        Tensor::from_vec(
+            g.data
+                .iter()
+                .flat_map(|v| [Self::divide64(std::slice::from_ref(v)); 64])
+                .collect(),
+            vec![g.shape[0], 8, 8],
+        )
+    }
+    fn update(&mut self, _: u32) {}
+    fn zero_grad(&mut self) {}
+}
+
 enum Op {
+    Projection(Box<CnnFp32>),
+    Stride2(usize),
+    GlobalMean8,
     BeginSkip,
     EndSkip,
     Norm(BatchNorm),
@@ -554,6 +641,25 @@ impl CnnFp32 {
                 self.inputs.push(current.clone())
             }
             match op {
+                Op::Projection(p) => skip = Some(p.forward_rows(current.clone(), training)),
+                Op::Stride2(s) => {
+                    let s = *s;
+                    for row in &mut current {
+                        *row = (0..row.len() / 4)
+                            .map(|i| row[i / (s / 2) * 2 * s + i % (s / 2) * 2])
+                            .collect();
+                    }
+                }
+                Op::GlobalMean8 => {
+                    for row in &mut current {
+                        *row = row
+                            .as_chunks::<64>()
+                            .0
+                            .iter()
+                            .map(|c| c.iter().sum::<f32>() / 64.)
+                            .collect();
+                    }
+                }
                 Op::BeginSkip => skip = Some(current.clone()),
                 Op::EndSkip => add_skip(&mut current, skip.take().unwrap()),
                 Op::Norm(n) => n.forward(&mut current, training),
@@ -624,9 +730,13 @@ impl CnnFp32 {
                 }
             }
         }
+        (predictions, self.propagate(grad))
+    }
+    fn propagate(&mut self, mut grad: Rows) -> Rows {
         let mut skip = None;
         for (op, inputs) in self.ops.iter_mut().zip(&self.inputs).rev() {
             match op {
+                Op::Projection(p) => add_skip(&mut grad, p.propagate(skip.take().unwrap())),
                 Op::EndSkip => skip = Some(grad.clone()),
                 Op::BeginSkip => add_skip(&mut grad, skip.take().unwrap()),
                 Op::Norm(n) => n.backward(&mut grad),
@@ -634,6 +744,15 @@ impl CnnFp32 {
                 _ => {
                     for (x, g) in inputs.iter().zip(&mut grad) {
                         match op {
+                            Op::Stride2(s) => {
+                                let s = *s;
+                                let mut dx = vec![0.; x.len()];
+                                for (i, &v) in g.iter().enumerate() {
+                                    dx[i / (s / 2) * 2 * s + i % (s / 2) * 2] = v;
+                                }
+                                *g = dx;
+                            }
+                            Op::GlobalMean8 => *g = g.iter().flat_map(|v| [v / 64.; 64]).collect(),
                             Op::Conv(layer) => *g = layer.backward(x, g),
                             Op::Linear(layer) => *g = layer.backward(x, g),
                             Op::Relu => {
@@ -658,12 +777,13 @@ impl CnnFp32 {
             }
         }
         assert!(grad.iter().all(|row| row.len() == self.input_features));
-        (predictions, grad)
+        grad
     }
     pub fn zero_grad(&mut self) {
         for op in &mut self.ops {
             match op {
                 Op::Conv(c) => c.params.zero_grad(),
+                Op::Projection(p) => p.zero_grad(),
                 Op::Linear(c) => c.params.zero_grad(),
                 Op::Norm(n) => {
                     for c in &mut n.channels {
@@ -679,6 +799,7 @@ impl CnnFp32 {
         for op in &mut self.ops {
             match op {
                 Op::Conv(c) => c.params.update(lr_shift, samples),
+                Op::Projection(p) => p.update(lr_shift, samples),
                 Op::Linear(c) => c.params.update(lr_shift, samples),
                 Op::Norm(n) => n.update(lr_shift, samples),
                 _ => {}
@@ -690,6 +811,7 @@ impl CnnFp32 {
             .iter()
             .map(|op| match op {
                 Op::Conv(c) => c.params.nonfinite(),
+                Op::Projection(p) => p.nonfinite_parameters(),
                 Op::Linear(c) => c.params.nonfinite(),
                 Op::Norm(n) => n
                     .channels
@@ -1067,6 +1189,25 @@ fn cifar_conv(
     kernel: usize,
     padded: bool,
 ) -> usize {
+    let output = spatial_affine(net, ops, cin, cout, side, kernel, padded);
+    add_batch_norm(net, ops, cout);
+    output
+}
+
+fn add_batch_norm(net: &mut Sequential, ops: &mut Vec<Op>, cout: usize) {
+    ops.push(Op::Norm(BatchNorm::new(cout)));
+    net.add(Norm::batch(cout));
+}
+
+fn spatial_affine(
+    net: &mut Sequential,
+    ops: &mut Vec<Op>,
+    cin: usize,
+    cout: usize,
+    side: usize,
+    kernel: usize,
+    padded: bool,
+) -> usize {
     if padded {
         let pad = Pad2D {
             channels: cin,
@@ -1083,10 +1224,8 @@ fn cifar_conv(
     let mut reference = Convolution::from_integer(&conv);
     reference.params.max_grad = f32::INFINITY;
     ops.push(Op::Conv(reference));
-    ops.push(Op::Norm(BatchNorm::new(cout)));
     conv.kernels.shape = vec![cout, cin, kernel, kernel];
     net.add(Affine::conv2d(conv.kernels, conv.biases, Precision::Adaptive(32)).with_momentum(1, 1));
-    net.add(Norm::batch(cout));
     input_side - kernel + 1
 }
 
@@ -1097,15 +1236,77 @@ fn add_relu(net: &mut Sequential, ops: &mut Vec<Op>) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CifarArchitecture {
+    ResNet20,
     Residual,
     DeepResidual,
     Bottleneck,
     Plain,
 }
 
+fn resnet20(width: usize) -> (Sequential, CnnFp32) {
+    let mut net = Sequential::new();
+    let mut ops = Vec::new();
+    cifar_conv(&mut net, &mut ops, 3, width, 32, 3, true);
+    add_relu(&mut net, &mut ops);
+    let mut cin = width;
+    let mut side = 32;
+    for stage in 0..3 {
+        let cout = width << stage;
+        for _ in 0..3 {
+            let mut body = Sequential::new();
+            let projection = if cin != cout {
+                let mut shortcut = Sequential::new();
+                // Sampling commutes with the shortcut's pointwise convolution.
+                shortcut.add(Stride2(side));
+                let mut shortcut_ops = vec![Op::Stride2(side)];
+                cifar_conv(
+                    &mut shortcut,
+                    &mut shortcut_ops,
+                    cin,
+                    cout,
+                    side / 2,
+                    1,
+                    false,
+                );
+                ops.push(Op::Projection(Box::new(CnnFp32 {
+                    ops: shortcut_ops,
+                    inputs: vec![],
+                    input_features: cin * side * side,
+                    classes: cout * (side / 2) * (side / 2),
+                })));
+                spatial_affine(&mut body, &mut ops, cin, cout, side, 3, true);
+                body.add(Stride2(side));
+                ops.push(Op::Stride2(side));
+                side /= 2;
+                add_batch_norm(&mut body, &mut ops, cout);
+                Some(shortcut)
+            } else {
+                ops.push(Op::BeginSkip);
+                cifar_conv(&mut body, &mut ops, cin, cout, side, 3, true);
+                None
+            };
+            add_relu(&mut body, &mut ops);
+            cifar_conv(&mut body, &mut ops, cout, cout, side, 3, true);
+            net.add(match projection {
+                Some(p) => Residual::with_projection(body, p),
+                None => Residual::new(body),
+            });
+            ops.push(Op::EndSkip);
+            add_relu(&mut net, &mut ops);
+            cin = cout;
+        }
+    }
+    net.add(GlobalMean8);
+    ops.push(Op::GlobalMean8);
+    cifar_head(net, ops, cin)
+}
+
 /// CIFAR models with independently implemented FP32 and adaptive integer math.
 /// The plain control has the same layers and parameters but no shortcut sums.
 pub fn build_cifar_spatial(width: usize, architecture: CifarArchitecture) -> (Sequential, CnnFp32) {
+    if architecture == CifarArchitecture::ResNet20 {
+        return resnet20(width);
+    }
     let mut net = Sequential::new();
     let mut ops = Vec::new();
     let mut side = 32;
@@ -1152,7 +1353,11 @@ pub fn build_cifar_spatial(width: usize, architecture: CifarArchitecture) -> (Se
         }
         cin = cout;
     }
-    let head = Linear::new(cin * side * side, 100, 12, 12, 32);
+    cifar_head(net, ops, cin * side * side)
+}
+
+fn cifar_head(mut net: Sequential, mut ops: Vec<Op>, features: usize) -> (Sequential, CnnFp32) {
+    let head = Linear::new(features, 100, 12, 12, 32);
     let mut reference = Dense::from_integer(&head);
     reference.params.max_grad = f32::INFINITY;
     ops.push(Op::Linear(reference));
@@ -1171,6 +1376,33 @@ pub fn build_cifar_spatial(width: usize, architecture: CifarArchitecture) -> (Se
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resnet_sampling_transpose_and_channel_means() {
+        let x = Tensor::from_vec(
+            (0..16).map(|v| Dyadic::new(v - 8, 0)).collect(),
+            vec![1, 4, 4],
+        );
+        let mut stride = Stride2(4);
+        let y = stride.forward(&x.view());
+        assert_eq!(y.data, [-8, -6, 0, 2].map(|v| Dyadic::new(v, 0)));
+        let dx = stride.backward(&y.view());
+        assert_eq!(
+            dx.data.iter().map(|d| d.v).collect::<Vec<_>>(),
+            [-8, 0, -6, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0]
+        );
+        let mut avg = GlobalMean8;
+        let mut data = vec![Dyadic::new(0, 0); 128];
+        data[0] = Dyadic::new(-3, 1);
+        data[1] = Dyadic::new(1, 2);
+        data[64] = Dyadic::new(i32::MAX, 0);
+        let y = avg.forward(&Tensor::from_vec(data, vec![2, 8, 8]).view());
+        assert_eq!(y.data[0].to_f64(), -1.25 / 64.);
+        assert_eq!(y.data[1].to_f64(), i32::MAX as f64 / 64.);
+        let dx = avg.backward(&Tensor::from_vec(vec![Dyadic::new(-1, 1)], vec![1]).view());
+        assert_eq!(dx.shape, [1, 8, 8]);
+        assert!(dx.data.iter().all(|d| d.to_f64() == -1. / 128.));
+    }
 
     #[test]
     fn padding_has_zero_border_and_crops_its_backward_gradient() {
@@ -1209,6 +1441,7 @@ mod tests {
             CifarArchitecture::Plain,
             CifarArchitecture::DeepResidual,
             CifarArchitecture::Bottleneck,
+            CifarArchitecture::ResNet20,
         ] {
             seed_rng(7477);
             let (mut integer, mut fp32) = build_cifar_spatial(2, architecture);
