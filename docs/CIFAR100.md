@@ -244,6 +244,28 @@ For the full schedule replace `5 step200` with `200 step200`. For a matched
 constant-rate comparison use `200 4`. Measure fine-label top-1 on the
 5,000 validation images before selecting a recipe for official testing.
 
+The runner supports low-overhead phase timing and an epoch-boundary wall-clock
+budget. `INTEGER_PROFILE=1` reports model/dataset setup, input preparation,
+training, and validation time. `INTEGER_TIME_BUDGET_SECS` stops cleanly after
+the next completed validation when the budget is reached; it never evaluates
+the optional official test file on a budget stop. Example:
+
+```sh
+INTEGER_PROFILE=1 INTEGER_TIME_BUDGET_SECS=900 \
+  target/release/examples/cifar100 --architecture resnet20 \
+  /path/to/train.bin - 2027 200 step200 450 adaptive 16 crop batch-norm single
+```
+
+Budgeted runs report `checkpoint=none`: they are bounded pilot runs, not
+resumable experiments. Do not treat them as equivalent to a full epoch budget.
+Crop preparation now reuses one scratch image per minibatch rather than
+allocating one per training row. This is an allocation reduction, not yet a
+measured end-to-end speedup. A smoke run (`fp32`, width 1, 100 training rows,
+one epoch, one-second budget) reported model init 0 ms, dataset load 45 ms,
+training 55 ms, validation 751 ms, and stopped after epoch 1 at 1.6 s total.
+This only verifies profiler/budget behavior; the deliberately tiny model is
+not an accuracy or representative performance result.
+
 **Compute-budget update (2026-12-16):** A paired 5-epoch run on the laptop
 was stopped during its first training epoch, after both backends reported
 the same initialization validation result (53/5,000, 1.06%). It produced

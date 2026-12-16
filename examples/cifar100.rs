@@ -282,6 +282,9 @@ fn inputs(data: &Dataset, rows: &[usize], augmentation: &mut Augmentation) -> Te
         InputKind::Pixels => vec![rows.len(), 3, SIDE, SIDE],
     };
     let mut features = Vec::with_capacity(shape.iter().product());
+    // Reuse a single crop scratch buffer for the batch. The previous loop
+    // allocated and zero-filled an entire RGB image for every augmented row.
+    let mut cropped = [0; 3 * PLANE];
     for &row in rows {
         let (top, left, flip) = match augmentation {
             Augmentation::Plain => (0, 0, false),
@@ -302,7 +305,6 @@ fn inputs(data: &Dataset, rows: &[usize], augmentation: &mut Augmentation) -> Te
         } else if top == 0 && left == 0 && !flip {
             data.input.append(data.pixels(row), &mut features);
         } else {
-            let mut cropped = [0; 3 * PLANE];
             reflected_crop(data.pixels(row), &mut cropped, top, left, flip);
             data.input.append(&cropped, &mut features);
         }
@@ -529,7 +531,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("evaluation must be single or mirror".into()),
     };
     let start = Instant::now();
+    let profile = std::env::var("INTEGER_PROFILE").is_ok_and(|v| v != "0");
+    let budget = std::env::var("INTEGER_TIME_BUDGET_SECS")
+        .ok()
+        .map(|v| v.parse::<u64>())
+        .transpose()?
+        .map(std::time::Duration::from_secs);
     seed_rng(seed);
+    let model_started = Instant::now();
     let (mut model, input) = if let Some(architecture) = spatial {
         let (integer, fp32) = cnn_reference::build_cifar_spatial(width, architecture);
         let model = if backend == "fp32" {
@@ -544,12 +553,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             InputKind::Features,
         )
     };
+    let model_init = model_started.elapsed();
+    let dataset_started = Instant::now();
     let train = Dataset::load(
         Path::new(&args[0]),
         500,
         input,
         matches!(transform, Augmentation::Crop(_)),
     )?;
+    let dataset_load = dataset_started.elapsed();
     let (mut order, validation) = split(&train.labels, train_per_class);
     let mut shuffle_rng = XorShift64::new(seed.rotate_left(32));
     let rate = if scheduled {
@@ -558,13 +570,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         format!("2^-{lr_shift}")
     };
     println!(
-        "architecture={architecture} backend={backend} width={width} augmentation={augmentation} activation={activation} evaluation={evaluation} seed={seed} epochs={epochs} lr={rate} batch={BATCH} train={} validation={}",
+        "architecture={architecture} backend={backend} width={width} augmentation={augmentation} activation={activation} evaluation={evaluation} seed={seed} epochs={epochs} lr={rate} batch={BATCH} train={} validation={} profile={profile} budget_secs={}",
         order.len(),
-        validation.len()
+        validation.len(),
+        budget.map_or_else(|| "none".to_owned(), |d| d.as_secs().to_string())
     );
+    if profile {
+        println!(
+            "profile_setup model_init_ms={} dataset_load_ms={}",
+            model_init.as_millis(),
+            dataset_load.as_millis()
+        );
+    }
     print!("epoch=0 ");
+    let eval_started = Instant::now();
     evaluate(&mut model, &train, &validation, "validation", mirror);
+    if profile {
+        println!(
+            "profile_initial_eval_ms={}",
+            eval_started.elapsed().as_millis()
+        );
+    }
     for epoch in 1..=epochs {
+        let epoch_started = Instant::now();
         let lr_shift = if scheduled {
             resnet_shift(epoch)
         } else {
@@ -573,10 +601,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         shuffle(&mut order, &mut shuffle_rng);
         let mut correct = 0;
         let mut loss_sum = 0.0;
+        let mut input_time = std::time::Duration::ZERO;
+        let mut train_time = std::time::Duration::ZERO;
         for batch in order.chunks(BATCH) {
             let labels: Vec<_> = batch.iter().map(|&row| train.labels[row]).collect();
-            let (batch_correct, batch_loss) =
-                model.train(&inputs(&train, batch, &mut transform), &labels, lr_shift);
+            let input_started = Instant::now();
+            let batch_inputs = inputs(&train, batch, &mut transform);
+            input_time += input_started.elapsed();
+            let train_started = Instant::now();
+            let (batch_correct, batch_loss) = model.train(&batch_inputs, &labels, lr_shift);
+            train_time += train_started.elapsed();
             correct += batch_correct;
             loss_sum += batch_loss;
         }
@@ -586,10 +620,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             loss_sum / order.len() as f64,
             start.elapsed().as_secs_f64()
         );
+        if profile {
+            print!(
+                "profile_input_ms={} profile_train_ms={} profile_epoch_ms={} ",
+                input_time.as_millis(),
+                train_time.as_millis(),
+                epoch_started.elapsed().as_millis()
+            );
+        }
         if scheduled {
             print!("lr=2^-{lr_shift} ");
         }
+        let eval_started = Instant::now();
         evaluate(&mut model, &train, &validation, "validation", mirror);
+        if profile {
+            println!("profile_eval_ms={}", eval_started.elapsed().as_millis());
+        }
+        if budget.is_some_and(|limit| start.elapsed() >= limit) {
+            println!(
+                "stopped_at_epoch={epoch} reason=time_budget elapsed_secs={:.1} checkpoint=none",
+                start.elapsed().as_secs_f64()
+            );
+            return Ok(());
+        }
     }
     drop(train);
     if let Some(path) = args.get(1).filter(|arg| arg.as_str() != "-") {
