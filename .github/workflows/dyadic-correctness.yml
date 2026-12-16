@@ -29,6 +29,8 @@ jobs:
         run: cargo test --locked --test cnn_integration
       - name: Check that validation size cannot change training updates
         run: cargo test --locked --example held_out validation_size_does_not_change_subsequent_updates
+      - name: CIFAR-100 feature and split checks (no dataset)
+        run: cargo test --locked --example cifar100
       - name: Complete locked test suite (issue 35 gate)
         run: cargo test --locked
       - name: Documentation tests
