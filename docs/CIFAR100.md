@@ -247,3 +247,55 @@ convolution/affine multiply-accumulates per image versus 3.27 million for the
 basic residual model. That is an operation count, not a measured runtime
 speedup. The narrow deep variant did not beat the single-block model.
 Neither screen accessed the official test partition.
+
+### Full-data native integer vs matched Rust FP32
+
+The width-16 `residual` pair used all 45,000 training images, batch 32,
+seed 2027, crop/flip and a constant `2^-4`. Both started at 62/5,000 on
+single-view validation. At the scheduled endpoint (epoch 25):
+
+| Rust backend | Validation top-1 | Training loss | Elapsed | Peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Adaptive integer | 2,416/5,000 (48.32%) | 1.8419 | 13,975.6 s | 254 MiB |
+| Scalar FP32 | 2,456/5,000 (49.12%) | 1.8208 | 10,858.3 s | 178 MiB |
+
+Both predicted all 100 classes. The integer model finished 0.80 percentage
+points behind the matched reference on this seed. This comparison uses the
+Rust FP32 implementation, not the PyTorch screen. The official test file
+was omitted. Reproduce with:
+
+```sh
+cargo build --locked --release --example cifar100
+for backend in adaptive fp32; do
+  target/release/examples/cifar100 --architecture residual /path/to/train.bin - \
+    2027 25 4 450 "$backend" 16 crop batch-norm single
+done
+```
+
+The runs used `b8bca2d`, Rust 1.95.0, Cargo release defaults, no extra
+flags, on the i9-13900HX Linux host above, concurrently pinned to logical
+CPUs 0 and 2. The integer convolution uses exact shared-scale products and
+bounded i64 partial sums, restoring the Q60 scale before quantization.
+It retains the original wide traversal when the bounds cannot guarantee
+exactness, scales cannot be shared losslessly, or early rounding is requested.
+
+On logical CPU 4, a short end-to-end comparison used the same adaptive
+command with `2027 1 4 4` (400 training images, validation before and after).
+In run order, the original `f93f048` took 80.64 s, the optimized kernel
+took 45.88 s and 47.12 s, and the original took 92.53 s. All four printed
+identical epoch metrics. This validation-heavy workload ran alongside
+other jobs; its timing does not measure full-epoch training speedup.
+
+For official-test confirmation, freeze the same width, learning rate,
+epoch budget and single-view evaluation across the three MLP comparison
+seeds. Evaluate only the final epoch:
+
+```sh
+for seed in 7477 8581 9697; do
+  for backend in adaptive fp32; do
+    target/release/examples/cifar100 --architecture residual \
+      /path/to/train.bin /path/to/test.bin "$seed" 25 4 450 "$backend" \
+      16 crop batch-norm single
+  done
+done
+```
