@@ -113,6 +113,13 @@ the fixed-size chunk change for Rust 1.100 Clippy (`7f828bd`).
 
 ## Wider adaptive candidate
 
+Changing the affine arithmetic alone did not remove the fixed-grid control's
+accuracy ceiling. Without normalization or augmentation, the adaptive backend
+at seed 1337 reached 32.00% validation with 96 units and 15 epochs at `2^-4`.
+With 256 units and 20 epochs it reached 33.50% at `2^-4` and 31.52% at `2^-3`.
+These runs used all 45,000 training and 5,000 validation rows; no official test
+data was evaluated.
+
 The development screen used only the training partition. At seed 2027 the
 256-unit FP32 model with layer normalization and crop/flip reached 38.10%
 validation accuracy after 25 epochs at `2^-4`, versus 37.66% at `2^-5`
@@ -136,3 +143,7 @@ target/release/examples/cifar100 /path/to/train.bin - \
 The official test partition was previously used for the fixed-grid control.
 The wider candidate's settings came from validation runs; the new seed set
 does not make the official images a new independent dataset.
+
+The frozen wider FP32 reference finished at **37.17%, 38.53%, and 37.94%**
+on the full official test partition, in seed order (mean **37.88%**). The
+corresponding adaptive integer runs are still in progress.
