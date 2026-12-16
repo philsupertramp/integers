@@ -12,17 +12,17 @@ The extracted `test.bin` SHA-256 is
 cargo run --locked --release --example cifar100 -- /path/to/train.bin /path/to/test.bin
 ```
 
-The default is a constant learning rate of **`2^-4` (0.0625)**, 15 epochs,
-seed 1337, batch size 32, and momentum 0.5. As in the rest of the library, the
-optimizer averages each batch (including the partial last batch) before the
-momentum update. For validation-only runs, leave the test argument out or pass
-`-` in its place. The optional positional settings after the test argument are
+The default is the **adaptive** 256-unit model below, with a constant learning
+rate of **`2^-4` (0.0625)**, 25 epochs, seed 7477, batch size 32, and affine
+momentum 0.5. The optimizer averages each batch (including the partial last
+batch) before the momentum update. For validation-only runs, leave the test
+argument out or pass `-` in its place. The optional positional settings are
 `SEED EPOCHS LR_SHIFT TRAIN_PER_CLASS BACKEND WIDTH AUGMENTATION ACTIVATION EVALUATION`;
 `LR_SHIFT` means `2^-LR_SHIFT`. For example, this runs the 9,000-image
 fixed-grid screen at `2^-4`:
 
 ```sh
-cargo run --locked --release --example cifar100 -- /path/to/train.bin - 1337 10 4 90
+cargo run --locked --release --example cifar100 -- /path/to/train.bin - 1337 10 4 90 integer
 ```
 
 The example holds out 50 images per fine class from the 50,000-image training
@@ -35,28 +35,31 @@ the last update and evaluated once, over all 10,000 images.
 
 The 320 input features are centered per-channel means over 4×4 patches and
 locally normalized histograms of directed luminance gradients over 8×8 patches.
-The classifier is `Linear(320,96) → ReLU → Linear(96,100)` on the default
-`Sequential` backend. It trains on raw logits using the integer cross-entropy
+The fixed-grid control is `Linear(320,96) → ReLU → Linear(96,100)` on the default
+`Sequential` backend. The integer models train on raw logits using the integer cross-entropy
 from [#68](https://github.com/philsupertramp/integers/pull/68), with no separate
-Softmax layer. Features, parameters and activations use 12 fractional bits.
-The loss gradient is stochastically requantized to 16 fractional bits before
-backward to give the batch accumulator headroom. Weight initialization and
+Softmax layer. Features and initial affine parameters use 12 fractional bits.
+The fixed-grid control also uses 12 fractional bits for its activations, and
+stochastically requantizes loss gradients to 16 fractional bits before backward
+to give the batch accumulator headroom. Weight initialization and
 reporting use floats; feature extraction, loss, forward, backward and optimizer
 math are integer-only under [ADR-002](ARCHITECTURE_DECISIONS.md#adr-002--integer-training-arithmetic-boundary).
 
+The default classifier is `Affine(320,256) → LayerNorm → ReLU → Affine(256,100)`.
 The `adaptive` backend uses [#68](https://github.com/philsupertramp/integers/pull/68)'s
-integer `Affine` layers with adaptive 32-bit scales and late rounding, and
-supports its integer `Norm::layer` between the hidden affine layer and ReLU.
+integer `Affine` layers with adaptive 32-bit scales and late rounding, and its
+integer `Norm::layer` between the hidden affine layer and ReLU.
 Both operators are already compiled on `master` with default features.
 The `fp32` backend matches either topology according to the given settings.
-Optional training augmentation is `flip` (horizontal reflection) or `crop`
-(reflection-pad by four pixels, random crop, and horizontal reflection with
-probability 1/2). `mirror` evaluation compares the sum of original and
+The default training augmentation `crop` reflection-pads by four pixels,
+then takes a random crop and flips horizontally with probability 1/2. `flip`
+uses horizontal reflection alone; `plain` disables augmentation. The default
+`mirror` evaluation compares the sum of original and
 horizontally reflected logits, aligning the integer logits before summing.
 Validation and test never consume the training augmentation stream.
-Selecting `adaptive` or `fp32` defaults to the width, augmentation, hidden
-layer and evaluation settings of the wider recipe. To run the original
-FP32 control, specify `96 plain relu single` explicitly.
+Selecting `integer` defaults to the fixed-grid control. `adaptive` and `fp32`
+default to the wider recipe. To run the original FP32 control, specify
+`96 plain relu single` explicitly.
 
 ## Learning-rate screen
 
@@ -153,6 +156,24 @@ The official test partition was previously used for the fixed-grid control.
 The wider candidate's settings came from validation runs; the new seed set
 does not make the official images a new independent dataset.
 
-The frozen wider FP32 reference finished at **37.17%, 38.53%, and 37.94%**
-on the full official test partition, in seed order (mean **37.88%**). The
-corresponding adaptive integer runs are still in progress.
+| Seed | Adaptive validation, epoch 25 | Adaptive integer test | Matched FP32 test |
+| --- | ---: | ---: | ---: |
+| 7477 | 38.22% | 3,717/10,000 (37.17%) | 3,717/10,000 (37.17%) |
+| 8581 | 38.88% | 3,840/10,000 (38.40%) | 3,853/10,000 (38.53%) |
+| 9697 | 38.82% | 3,775/10,000 (37.75%) | 3,794/10,000 (37.94%) |
+
+Mean official test accuracy was **37.77% adaptive integer** and **37.88% FP32**.
+The integer result improved by **6.08 percentage points** over the original
+integer control across the two seed sets (not a paired comparison between
+recipes). Each wider run predicted all 100 classes. For seed 7477, halving the
+rate to `2^-5` gave **37.86% validation** vs **38.22%** at `2^-4`. At `2^-4`
+the three integer endpoint losses were 2.4438–2.4471. These runs support a
+constant rate for this recipe and budget; the modest absolute accuracy and
+small test gap do not establish parity for larger architectures.
+
+The wider runs used the exercise code in `9348421`, built with `--release
+--no-default-features` on the same Rust 1.95.0 and host. The three adaptive
+runs took 1,784–1,788 seconds and used about 280 MiB peak process RSS. The
+FP32 runs took about 229 seconds and used about 274 MiB. Runs were concurrent,
+with adaptive pinned to performance cores and FP32 pinned to efficiency cores.
+These are observed run times on this host rather than a controlled speed ratio.

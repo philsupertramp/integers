@@ -400,7 +400,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .into(),
         );
     }
-    let backend = args.get(6).map_or("integer", String::as_str);
+    let backend = args.get(6).map_or("adaptive", String::as_str);
     let recipe = if backend == "integer" { CONTROL } else { WIDER };
     let seed: u64 = args.get(2).map_or(Ok(recipe.seed), |arg| arg.parse())?;
     let epochs: usize = args.get(3).map_or(Ok(recipe.epochs), |arg| arg.parse())?;
