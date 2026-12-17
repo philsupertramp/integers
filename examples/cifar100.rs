@@ -1,6 +1,10 @@
 //! Train an integer classifier on the official CIFAR-100 binary files.
 //! See docs/CIFAR100.md for the recipe and evaluation protocol.
 
+#[cfg(test)]
+#[path = "../tests/support/trainer_conformance.rs"]
+mod trainer_conformance;
+
 use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
@@ -559,6 +563,11 @@ impl Backend {
         };
         model.set_training(true);
         model.zero_grad();
+        if profile_layers {
+            for layer in &mut model.layers {
+                layer.set_profile_enabled(true);
+            }
+        }
         let mut forward_ns = vec![0; model.layers.len()];
         let mut backward_ns = vec![0; model.layers.len()];
         let mut update_ns = vec![0; model.layers.len()];
@@ -589,7 +598,7 @@ impl Backend {
             .count();
         let loss_sum = loss.data.iter().map(|value| value.to_f64()).sum();
         let layers = if profile_layers {
-            model
+            let mut timings: Vec<_> = model
                 .layers
                 .iter()
                 .enumerate()
@@ -599,7 +608,17 @@ impl Backend {
                         forward_ns[i] + backward_ns[i] + update_ns[i],
                     )
                 })
-                .collect()
+                .collect();
+            for (i, layer) in model.layers.iter_mut().enumerate() {
+                timings.extend(
+                    layer
+                        .take_profile_ns()
+                        .into_iter()
+                        .map(|(name, ns)| (format!("{}[{i}]/{name}", layer.name()), ns)),
+                );
+                layer.set_profile_enabled(false);
+            }
+            timings
         } else {
             Vec::new()
         };
@@ -932,6 +951,61 @@ mod tests {
     }
 
     #[test]
+    fn cifar_checkpoint_file_restores_sampler_and_augmentation_rngs() {
+        let path = std::env::temp_dir().join(format!(
+            "integers-cifar100-sampler-resume-{}.bin",
+            std::process::id()
+        ));
+        let config = "cifar100-sampler-state-regression";
+        seed_rng(404);
+        let model = Backend::new("integer", 2, false).unwrap();
+        let mut order = [4, 2, 1, 3];
+        let mut shuffle_rng = XorShift64::new(505);
+        let mut augmentation = Augmentation::Crop(XorShift64::new(606));
+        let expected_shuffle = shuffle_rng.state();
+        let expected_augmentation = augmentation.state();
+        let expected_arithmetic = integers::rng::rng_state();
+        save_checkpoint(
+            &path,
+            config,
+            7,
+            &model,
+            &order,
+            &shuffle_rng,
+            &augmentation,
+        )
+        .unwrap();
+
+        order.fill(0);
+        shuffle_rng.set_state(707).unwrap();
+        augmentation.restore(808).unwrap();
+        seed_rng(909);
+        let mut restored = Backend::new("integer", 2, false).unwrap();
+        let mut restored_order = [0; 4];
+        let mut restored_shuffle_rng = XorShift64::new(1);
+        let mut restored_augmentation = Augmentation::Crop(XorShift64::new(2));
+        let resume = load_checkpoint(
+            &path,
+            config,
+            &mut restored,
+            &mut restored_order,
+            &mut restored_shuffle_rng,
+            &mut restored_augmentation,
+        )
+        .unwrap();
+        assert_eq!(resume.next_epoch, 7);
+        assert_eq!(restored_order, [4, 2, 1, 3]);
+        assert_eq!(restored_shuffle_rng.state(), expected_shuffle);
+        assert_eq!(restored_augmentation.state(), expected_augmentation);
+        assert_eq!(integers::rng::rng_state(), expected_arithmetic);
+        assert_eq!(
+            restored.save_training_state().unwrap(),
+            model.save_training_state().unwrap()
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn adaptive_and_fp32_backends_learn_the_same_separable_batch() {
         let rows = 8;
         let batch = Tensor::from_vec(
@@ -954,6 +1028,259 @@ mod tests {
             let (correct, loss, _) = model.train(&batch, &labels, 4, false);
             assert_eq!(correct, rows, "{backend}");
             assert!(loss < initial_loss / 2.0, "{backend} loss={loss}");
+        }
+    }
+
+    #[test]
+    fn generic_trainer_profiles_budgets_and_resumes_each_cifar_architecture_family() {
+        let scenarios = [
+            ("mlp-integer", None, "integer"),
+            ("mlp", None, "adaptive"),
+            ("mlp-fp32", None, "fp32"),
+            ("residual", Some(CifarArchitecture::Residual), "adaptive"),
+            ("residual-fp32", Some(CifarArchitecture::Residual), "fp32"),
+            (
+                "residual-deep",
+                Some(CifarArchitecture::DeepResidual),
+                "adaptive",
+            ),
+            (
+                "residual-deep-fp32",
+                Some(CifarArchitecture::DeepResidual),
+                "fp32",
+            ),
+            (
+                "bottleneck",
+                Some(CifarArchitecture::Bottleneck),
+                "adaptive",
+            ),
+            (
+                "bottleneck-fp32",
+                Some(CifarArchitecture::Bottleneck),
+                "fp32",
+            ),
+            ("plain-spatial", Some(CifarArchitecture::Plain), "adaptive"),
+            ("plain-spatial-fp32", Some(CifarArchitecture::Plain), "fp32"),
+            (
+                "resnet20-adaptive",
+                Some(CifarArchitecture::ResNet20),
+                "adaptive",
+            ),
+            ("resnet20-fp32", Some(CifarArchitecture::ResNet20), "fp32"),
+        ];
+        let labels = [0, 1];
+        let order = [0, 1];
+        let lr_shift = 4;
+
+        for (case, architecture, backend_name) in scenarios {
+            let input = if architecture.is_some() {
+                Tensor::from_vec(
+                    (0..2 * 3 * SIDE * SIDE)
+                        .map(|i| Dyadic::new((i as i32 % 31) - 15, 7))
+                        .collect(),
+                    vec![2, 3, SIDE, SIDE],
+                )
+            } else {
+                Tensor::from_vec(
+                    (0..2 * FEATURES)
+                        .map(|i| Dyadic::new((i as i32 % 31) - 15, SHIFT))
+                        .collect(),
+                    vec![2, FEATURES],
+                )
+            };
+            let build = || -> Backend {
+                if let Some(architecture) = architecture {
+                    let (integer, fp32) = cnn_reference::build_cifar_spatial(1, architecture);
+                    if backend_name == "fp32" {
+                        Backend::Fp32Spatial(fp32)
+                    } else {
+                        Backend::Adaptive(integer)
+                    }
+                } else {
+                    Backend::new(backend_name, 2, backend_name != "integer").unwrap()
+                }
+            };
+            let prepare = |rows: &[usize]| {
+                let sample_size = input.shape[1..].iter().product::<usize>();
+                Tensor::from_vec(
+                    rows.iter()
+                        .flat_map(|&row| {
+                            input.data[row * sample_size..(row + 1) * sample_size]
+                                .iter()
+                                .copied()
+                        })
+                        .collect(),
+                    std::iter::once(rows.len())
+                        .chain(input.shape[1..].iter().copied())
+                        .collect(),
+                )
+            };
+
+            super::trainer_conformance::assert_trainer_conformance(
+                case,
+                build,
+                &order,
+                &labels,
+                2,
+                lr_shift,
+                || {
+                    let input = &input;
+                    move |rows: &[usize]| {
+                        let sample_size = input.shape[1..].iter().product::<usize>();
+                        Tensor::from_vec(
+                            rows.iter()
+                                .flat_map(|&row| {
+                                    input.data[row * sample_size..(row + 1) * sample_size]
+                                        .iter()
+                                        .copied()
+                                })
+                                .collect(),
+                            std::iter::once(rows.len())
+                                .chain(input.shape[1..].iter().copied())
+                                .collect(),
+                        )
+                    }
+                },
+                || seed_rng(0x71_0000 + case.len() as u64),
+                || integers::rng::rng_state().to_le_bytes().to_vec(),
+                |state| {
+                    integers::rng::restore_rng_state(u64::from_le_bytes(
+                        state.try_into().map_err(|_| "bad RNG state".to_string())?,
+                    ))
+                    .map_err(str::to_owned)
+                },
+            );
+
+            seed_rng(0x71_0000 + case.len() as u64);
+            let mut uninterrupted = build();
+            let baseline_trainer = Trainer::new(2, None, true);
+            let baseline = baseline_trainer
+                .fit_epochs(
+                    &mut uninterrupted,
+                    0,
+                    2,
+                    &order,
+                    &labels,
+                    lr_shift,
+                    &prepare,
+                    |_, _, report| {
+                        assert!(
+                            !report.layer_ns.is_empty(),
+                            "{case}: missing profile output"
+                        );
+                        if backend_name == "adaptive"
+                            && architecture.is_some_and(|a| a != CifarArchitecture::Plain)
+                        {
+                            assert!(
+                                report
+                                    .layer_ns
+                                    .iter()
+                                    .any(|(name, _)| name.contains("/body/")),
+                                "{case}: missing nested residual profile"
+                            );
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(baseline.epochs_completed, 2, "{case}");
+            let mut hottest = baseline.epoch_reports[0].layer_ns.clone();
+            hottest.sort_by_key(|(_, ns)| std::cmp::Reverse(*ns));
+            let nested: Vec<_> = hottest
+                .iter()
+                .filter(|(name, _)| name.contains("/body/") || name.contains("/projection/"))
+                .take(3)
+                .cloned()
+                .collect();
+            eprintln!(
+                "trainer-profile {case} hottest={:?} nested={nested:?}",
+                &hottest[..hottest.len().min(3)]
+            );
+            let expected_state = uninterrupted.save_training_state().unwrap();
+
+            seed_rng(0x71_0000 + case.len() as u64);
+            let mut interrupted = build();
+            let budget_trainer = Trainer::new(2, Some(std::time::Duration::ZERO), true);
+            let mut checkpoint = None;
+            let stopped = budget_trainer
+                .fit_epochs(
+                    &mut interrupted,
+                    0,
+                    2,
+                    &order,
+                    &labels,
+                    lr_shift,
+                    &prepare,
+                    |model, next_epoch, report| {
+                        assert!(
+                            !report.layer_ns.is_empty(),
+                            "{case}: missing profile output"
+                        );
+                        checkpoint = Some(TrainingCheckpoint::capture(
+                            model,
+                            next_epoch,
+                            integers::rng::rng_state().to_le_bytes().to_vec(),
+                        )?);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(stopped.epochs_completed, 1, "{case}");
+            assert!(stopped.budget_exhausted, "{case}");
+            let checkpoint = checkpoint.expect("epoch callback must save checkpoint");
+            let checkpoint_path = std::env::temp_dir().join(format!(
+                "integers-cifar100-resume-{}-{case}.bin",
+                std::process::id()
+            ));
+            checkpoint
+                .save(&checkpoint_path, case)
+                .unwrap_or_else(|error| panic!("{case}: checkpoint save failed: {error}"));
+            let checkpoint = TrainingCheckpoint::load(&checkpoint_path, case)
+                .unwrap_or_else(|error| panic!("{case}: checkpoint reload failed: {error}"));
+
+            seed_rng(0x71_0000 + case.len() as u64);
+            let mut resumed = build();
+            checkpoint.restore(&mut resumed).unwrap();
+            let rng_state =
+                u64::from_le_bytes(checkpoint.sampler_state.as_slice().try_into().unwrap());
+            integers::rng::restore_rng_state(rng_state).unwrap();
+            let resume_trainer = Trainer::new(2, None, true);
+            let resumed_report = resume_trainer
+                .fit_epochs(
+                    &mut resumed,
+                    checkpoint.next_epoch,
+                    2,
+                    &order,
+                    &labels,
+                    lr_shift,
+                    &prepare,
+                    |_, _, report| {
+                        assert!(
+                            !report.layer_ns.is_empty(),
+                            "{case}: missing resumed profile"
+                        );
+                        if backend_name == "adaptive"
+                            && architecture.is_some_and(|a| a != CifarArchitecture::Plain)
+                        {
+                            assert!(
+                                report
+                                    .layer_ns
+                                    .iter()
+                                    .any(|(name, _)| name.contains("/body/")),
+                                "{case}: missing resumed nested residual profile"
+                            );
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(resumed_report.epochs_completed, 1, "{case}");
+            assert_eq!(
+                resumed.save_training_state().unwrap(),
+                expected_state,
+                "{case}: resumed state differs from uninterrupted training"
+            );
+            std::fs::remove_file(checkpoint_path).unwrap();
         }
     }
 

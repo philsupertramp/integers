@@ -309,12 +309,50 @@ was stopped during its first training epoch, after both backends reported
 the same initialization validation result (53/5,000, 1.06%). It produced
 no trained-epoch accuracy, loss, or runtime comparison and accessed no
 official test data. The shared trainer, per-layer profiling, epoch-boundary
-budget and exact-resume checkpoints were added afterwards. Next use those
-tools to profile the convolution blocks at the intended width, then benchmark
-one targeted kernel/batch optimization against the independent numerical
-fixtures. Schedule another bounded validation pilot only after estimating
-its cost from that representative profile. Do not extrapolate compact-model
-timings to ResNet-20.
+budget and exact-resume checkpoints were added afterwards. A seven-replicate
+batch Conv2D experiment at batch 32, 3×32×32 input, 16 output channels and a
+3×3 kernel measured 324.5 ms for direct-buffer batching vs 319.4 ms for the
+per-sample reference (eight iterations per replicate). Because the candidate
+was slower, it was removed. Further optimization needs profiling at intended
+ResNet-20 widths and repeated controlled evidence of benefit. Schedule another
+bounded validation pilot only after estimating its cost from those profiles.
+Do not extrapolate compact-model timings to ResNet-20.
+
+The generic `Trainer::fit_epochs` contract is implemented by framework
+`Sequential` and by the CIFAR example's integer, adaptive, FP32 MLP and spatial
+reference `Backend`. The no-dataset example regression
+`generic_trainer_profiles_budgets_and_resumes_each_cifar_architecture_family`
+exercises profiling, zero-budget epoch-boundary stop/checkpoint and exact
+two-epoch resumed-state parity for MLP/integer, MLP/adaptive, MLP/FP32,
+residual, deep residual, bottleneck, plain-spatial, ResNet-20/adaptive and
+ResNet-20/FP32. Library tests
+separately round-trip checkpoint state for every built-in `Module` family and
+verify a composed experimental `Sequential` containing spatial, dense,
+normalization, residual and activation modules. This covers the repository's
+current trainable implementations and representative compositions, not
+arbitrary future third-party models: custom `TrainableModel`s must implement
+their own state codecs and include sampler/RNG state in the checkpoint
+callback.
+
+Run the architecture-family acceptance test and inspect its generated layer
+timings with:
+
+```sh
+cargo test --locked --example cifar100 --no-default-features \
+  generic_trainer_profiles_budgets_and_resumes_each_cifar_architecture_family \
+  -- --nocapture
+```
+
+In the debug test build, two-row synthetic ResNet-20/adaptive training showed
+top-level residual blocks at roughly 2.0–3.3 ms. Composite `Residual` timing
+also includes nested body/projection forward, backward and update entries, so
+the timed affine convolutions can be distinguished from shortcut and block
+overhead. Nested timings are inclusive within their parent block and must not
+be summed again with parent timings. The FP32 reference reported about 16 ms
+for the whole batch. These
+timings confirm architecture-specific nested profiling and identify residual
+convolutions as follow-up targets. Tiny synthetic input and debug flags make
+them unsuitable for throughput comparisons or optimization claims.
 
 ### Compact model checks
 

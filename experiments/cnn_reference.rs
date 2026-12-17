@@ -1048,6 +1048,57 @@ impl Module for Adaptive {
     fn name(&self) -> &'static str {
         "DepthAdaptive"
     }
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        let mut writer = integers::checkpoint::Writer::default();
+        writer.u64(self.input.len() as u64);
+        for &dimension in &self.input {
+            writer.u64(dimension as u64);
+        }
+        writer.u64(self.output.len() as u64);
+        for &dimension in &self.output {
+            writer.u64(dimension as u64);
+        }
+        writer.bytes(&self.layer.save_training_state()?);
+        match &self.norm {
+            Some(norm) => {
+                writer.u32(1);
+                writer.bytes(&norm.save_training_state()?);
+            }
+            None => writer.u32(0),
+        }
+        Ok(writer.0)
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        let mut reader = integers::checkpoint::Reader::new(state);
+        let input_len = usize::try_from(reader.u64()?).map_err(|error| error.to_string())?;
+        if input_len != self.input.len() {
+            return Err("adaptive checkpoint input rank mismatch".into());
+        }
+        for &dimension in &self.input {
+            if usize::try_from(reader.u64()?).map_err(|error| error.to_string())? != dimension {
+                return Err("adaptive checkpoint input shape mismatch".into());
+            }
+        }
+        let output_len = usize::try_from(reader.u64()?).map_err(|error| error.to_string())?;
+        if output_len != self.output.len() {
+            return Err("adaptive checkpoint output rank mismatch".into());
+        }
+        for &dimension in &self.output {
+            if usize::try_from(reader.u64()?).map_err(|error| error.to_string())? != dimension {
+                return Err("adaptive checkpoint output shape mismatch".into());
+            }
+        }
+        self.layer
+            .load_training_state(reader.blob().map_err(|error| error.to_string())?)?;
+        match (self.norm.as_mut(), reader.u32()?) {
+            (Some(norm), 1) => {
+                norm.load_training_state(reader.blob().map_err(|error| error.to_string())?)?;
+            }
+            (None, 0) => {}
+            _ => return Err("adaptive checkpoint normalization mismatch".into()),
+        }
+        reader.finish().map_err(|error| error.to_string())
+    }
     fn forward(&mut self, x: &TensorView) -> Tensor {
         let mut t = x.to_tensor();
         t.shape = self.input.clone();

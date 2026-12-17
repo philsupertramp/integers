@@ -159,6 +159,12 @@ pub trait Module {
     fn load_training_state(&mut self, _state: &[u8]) -> Result<(), String> {
         Err(format!("{} does not support checkpoints", self.name()))
     }
+    /// Enable optional nested profiling for composite modules.
+    fn set_profile_enabled(&mut self, _enabled: bool) {}
+    /// Return and clear timings for work performed inside a composite module.
+    fn take_profile_ns(&mut self) -> Vec<(String, u128)> {
+        Vec::new()
+    }
 }
 
 // ─── Sequential ───────────────────────────────────────────────────────────────
@@ -381,6 +387,26 @@ impl Sequential {
             layer.update(lr_shift);
             layer_ns[index] += started.elapsed().as_nanos();
         }
+    }
+
+    pub(crate) fn set_profile_enabled(&mut self, enabled: bool) {
+        for layer in &mut self.layers {
+            layer.set_profile_enabled(enabled);
+        }
+    }
+
+    pub(crate) fn take_nested_profile_ns(&mut self, prefix: &str) -> Vec<(String, u128)> {
+        let mut timings = Vec::new();
+        for (index, layer) in self.layers.iter_mut().enumerate() {
+            let layer_prefix = format!("{prefix}/{}[{index}]", layer.name());
+            timings.extend(
+                layer
+                    .take_profile_ns()
+                    .into_iter()
+                    .map(|(name, ns)| (format!("{layer_prefix}/{name}"), ns)),
+            );
+        }
+        timings
     }
 
     pub fn zero_grad(&mut self) {

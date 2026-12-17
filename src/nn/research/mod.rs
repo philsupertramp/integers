@@ -194,6 +194,8 @@ pub fn mse_gradient(scores: &Tensor, targets: &Tensor) -> Tensor {
 pub struct Residual {
     body: Sequential,
     projection: Option<Sequential>,
+    profiling: bool,
+    profile_ns: Vec<(String, u128)>,
 }
 impl Residual {
     pub fn new(body: Sequential) -> Self {
@@ -205,6 +207,8 @@ impl Residual {
         Self {
             body,
             projection: None,
+            profiling: false,
+            profile_ns: Vec::new(),
         }
     }
     /// Train both paths on the same input. Their output shapes must match.
@@ -254,24 +258,128 @@ impl Module for Residual {
         }
         reader.finish()
     }
+    fn set_profile_enabled(&mut self, enabled: bool) {
+        self.profiling = enabled;
+        self.profile_ns.clear();
+        self.body.set_profile_enabled(enabled);
+        if let Some(projection) = &mut self.projection {
+            projection.set_profile_enabled(enabled);
+        }
+    }
+    fn take_profile_ns(&mut self) -> Vec<(String, u128)> {
+        let mut timings = std::mem::take(&mut self.profile_ns);
+        timings.extend(self.body.take_nested_profile_ns("body"));
+        if let Some(projection) = &mut self.projection {
+            timings.extend(projection.take_nested_profile_ns("projection"));
+        }
+        timings
+    }
     fn forward_batch(&mut self, x: &Tensor) -> Tensor {
-        let y = self.body.forward_batch(x);
+        let y = if self.profiling {
+            let mut layer_ns = vec![0; self.body.layers.len()];
+            let output = self.body.forward_batch_timed(x, &mut layer_ns);
+            self.profile_ns.extend(
+                self.body
+                    .layers
+                    .iter()
+                    .zip(layer_ns)
+                    .enumerate()
+                    .map(|(i, (layer, ns))| (format!("body/{}[{i}]/forward", layer.name()), ns)),
+            );
+            output
+        } else {
+            self.body.forward_batch(x)
+        };
         match &mut self.projection {
+            Some(p) if self.profiling => {
+                let mut layer_ns = vec![0; p.layers.len()];
+                let projected = p.forward_batch_timed(x, &mut layer_ns);
+                self.profile_ns
+                    .extend(
+                        p.layers
+                            .iter()
+                            .zip(layer_ns)
+                            .enumerate()
+                            .map(|(i, (layer, ns))| {
+                                (format!("projection/{}[{i}]/forward", layer.name()), ns)
+                            }),
+                    );
+                sum(&projected, y)
+            }
             Some(p) => sum(&p.forward_batch(x), y),
             None => sum(x, y),
         }
     }
     fn backward_batch(&mut self, g: &Tensor) -> Tensor {
-        let dx = self.body.backward_batch_with_input_grad(g);
+        let dx = if self.profiling {
+            let mut layer_ns = vec![0; self.body.layers.len()];
+            let input_grad = self
+                .body
+                .backward_batch_timed_with_input_grad(g, &mut layer_ns);
+            self.profile_ns.extend(
+                self.body
+                    .layers
+                    .iter()
+                    .zip(layer_ns)
+                    .enumerate()
+                    .map(|(i, (layer, ns))| (format!("body/{}[{i}]/backward", layer.name()), ns)),
+            );
+            input_grad
+        } else {
+            self.body.backward_batch_with_input_grad(g)
+        };
         match &mut self.projection {
+            Some(p) if self.profiling => {
+                let mut layer_ns = vec![0; p.layers.len()];
+                let input_grad = p.backward_batch_timed_with_input_grad(g, &mut layer_ns);
+                self.profile_ns
+                    .extend(
+                        p.layers
+                            .iter()
+                            .zip(layer_ns)
+                            .enumerate()
+                            .map(|(i, (layer, ns))| {
+                                (format!("projection/{}[{i}]/backward", layer.name()), ns)
+                            }),
+                    );
+                sum(&input_grad, dx)
+            }
             Some(p) => sum(&p.backward_batch_with_input_grad(g), dx),
             None => sum(g, dx),
         }
     }
     fn update(&mut self, lr: u32) {
-        self.body.update(lr);
+        if self.profiling {
+            let mut layer_ns = vec![0; self.body.layers.len()];
+            self.body.update_timed(lr, &mut layer_ns);
+            self.profile_ns.extend(
+                self.body
+                    .layers
+                    .iter()
+                    .zip(layer_ns)
+                    .enumerate()
+                    .map(|(i, (layer, ns))| (format!("body/{}[{i}]/update", layer.name()), ns)),
+            );
+        } else {
+            self.body.update(lr);
+        }
         if let Some(p) = &mut self.projection {
-            p.update(lr);
+            if self.profiling {
+                let mut layer_ns = vec![0; p.layers.len()];
+                p.update_timed(lr, &mut layer_ns);
+                self.profile_ns
+                    .extend(
+                        p.layers
+                            .iter()
+                            .zip(layer_ns)
+                            .enumerate()
+                            .map(|(i, (layer, ns))| {
+                                (format!("projection/{}[{i}]/update", layer.name()), ns)
+                            }),
+                    );
+            } else {
+                p.update(lr);
+            }
         }
     }
     fn zero_grad(&mut self) {
