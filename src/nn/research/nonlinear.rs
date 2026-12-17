@@ -76,6 +76,16 @@ pub struct Softmax {
 }
 impl Module for Softmax {
     stateless_params!();
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        if state.is_empty() {
+            Ok(())
+        } else {
+            Err("research Softmax checkpoint must be empty".into())
+        }
+    }
     fn forward_batch(&mut self, x: &Tensor) -> Tensor {
         let v = fixed(x);
         assert!(x.shape.len() >= 2);
@@ -108,6 +118,16 @@ pub struct Gelu {
 }
 impl Module for Gelu {
     stateless_params!();
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        if state.is_empty() {
+            Ok(())
+        } else {
+            Err("GELU checkpoint must be empty".into())
+        }
+    }
     fn forward_batch(&mut self, x: &Tensor) -> Tensor {
         let mut v = fixed(x);
         self.shape = x.shape.clone();
@@ -149,6 +169,16 @@ pub struct Attention {
 }
 impl Module for Attention {
     stateless_params!();
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        if state.is_empty() {
+            Ok(())
+        } else {
+            Err("attention checkpoint must be empty".into())
+        }
+    }
     fn forward_batch(&mut self, x: &Tensor) -> Tensor {
         self.qkv = fixed(x);
         let &[n, 3, t, d] = x.shape.as_slice() else {

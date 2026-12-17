@@ -23,6 +23,16 @@ impl Module for ReLU {
     fn training_arithmetic(&self) -> TrainingArithmetic {
         TrainingArithmetic::IntegerOnly
     }
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        if state.is_empty() {
+            Ok(())
+        } else {
+            Err("ReLU checkpoint must be empty".into())
+        }
+    }
     /// Forward pass for a single sample
     fn forward(&mut self, input: &TensorView) -> Tensor {
         let sample_size = input.data.len();
@@ -228,6 +238,16 @@ impl Softmax {
 impl Module for Softmax {
     fn training_arithmetic(&self) -> TrainingArithmetic {
         TrainingArithmetic::FloatingPoint
+    }
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        if state.is_empty() {
+            Ok(())
+        } else {
+            Err("Softmax checkpoint must be empty".into())
+        }
     }
     fn name(&self) -> &'static str {
         "Softmax"

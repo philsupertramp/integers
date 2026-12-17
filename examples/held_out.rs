@@ -2,6 +2,11 @@
 //! A validation-only run never opens test data. A final run evaluates test
 //! exactly once after the fixed training budget.
 //! No FP arithmetic is performed in the integer Sequential training path.
+
+#[cfg(test)]
+#[path = "../tests/support/trainer_conformance.rs"]
+mod trainer_conformance;
+
 // The shared FP32 oracle exposes training helpers used by other experiments.
 // This target intentionally exercises only a subset of that reference API.
 #[allow(dead_code)]
@@ -33,17 +38,17 @@ const OUTPUT_BITS: u32 = 31;
 // Fixed independently of model seed: the same examples are held out in all runs.
 const SPLIT_SEED: u64 = 0x0123_4567_89AB_CDEF;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Backend {
     Integer,
     Fp32,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Task {
     Iris,
     Mnist,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Architecture {
     Dense,
     Cnn,
@@ -499,12 +504,82 @@ impl DenseFp32 {
             self.biases[i] -= lr * self.vel_b[i];
         }
     }
+
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        let mut writer = integers::checkpoint::Writer::default();
+        writer.u64(self.input as u64);
+        writer.u64(self.output as u64);
+        for values in [
+            &self.weights,
+            &self.biases,
+            &self.grad_w,
+            &self.grad_b,
+            &self.vel_w,
+            &self.vel_b,
+        ] {
+            writer.u64(values.len() as u64);
+            for &value in values {
+                writer.f32(value);
+            }
+        }
+        Ok(writer.0)
+    }
+
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        let mut reader = integers::checkpoint::Reader::new(state);
+        if usize::try_from(reader.u64()?).map_err(|e| e.to_string())? != self.input
+            || usize::try_from(reader.u64()?).map_err(|e| e.to_string())? != self.output
+        {
+            return Err("FP32 dense checkpoint dimensions mismatch".into());
+        }
+        for values in [
+            &mut self.weights,
+            &mut self.biases,
+            &mut self.grad_w,
+            &mut self.grad_b,
+            &mut self.vel_w,
+            &mut self.vel_b,
+        ] {
+            reader.expect_len(values.len()).map_err(|e| e.to_string())?;
+            for value in values {
+                *value = reader.f32().map_err(|e| e.to_string())?;
+            }
+        }
+        reader.finish().map_err(|e| e.to_string())
+    }
 }
 
 struct FloatMlp {
     layers: Vec<DenseFp32>,
 }
 impl FloatMlp {
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        let mut writer = integers::checkpoint::Writer::default();
+        writer.u64(self.layers.len() as u64);
+        for layer in &self.layers {
+            writer.u64(layer.input as u64);
+            writer.u64(layer.output as u64);
+            writer.bytes(&layer.save_training_state()?);
+        }
+        Ok(writer.0)
+    }
+
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        let mut reader = integers::checkpoint::Reader::new(state);
+        reader
+            .expect_len(self.layers.len())
+            .map_err(|e| e.to_string())?;
+        for layer in &mut self.layers {
+            if usize::try_from(reader.u64()?).map_err(|e| e.to_string())? != layer.input
+                || usize::try_from(reader.u64()?).map_err(|e| e.to_string())? != layer.output
+            {
+                return Err("FP32 MLP checkpoint dimensions mismatch".into());
+            }
+            layer.load_training_state(reader.blob().map_err(|e| e.to_string())?)?;
+        }
+        reader.finish().map_err(|e| e.to_string())
+    }
+
     fn activations(&self, input: &[f32]) -> Vec<Vec<f32>> {
         let mut history = vec![input.to_vec()];
         for (k, layer) in self.layers.iter().enumerate() {
@@ -593,23 +668,6 @@ impl FloatMlp {
         self.backward_from_activations(&activations, grad);
         pred
     }
-
-    fn accumulate_profiled(
-        &mut self,
-        input: &[f32],
-        target: &[f32],
-        profile: &mut TrainingProfile,
-    ) -> usize {
-        // Dense FP32 calls forward/backward per sample; integer uses batches.
-        let activations = timed(&mut profile.forward_ns, || self.activations(input));
-        let (pred, grad) = timed(&mut profile.loss_metrics_ns, || {
-            Self::loss_and_prediction(&activations, target)
-        });
-        timed(&mut profile.backward_ns, || {
-            self.backward_from_activations(&activations, grad)
-        });
-        pred
-    }
 }
 
 fn build_models(seed: u64, dims: &[usize]) -> (Sequential, FloatMlp) {
@@ -645,24 +703,6 @@ impl Fp32Model {
             Self::Cnn(model) => model.forward(input),
         }
     }
-    fn accumulate(&mut self, input: &[f32], target: &[f32]) -> usize {
-        match self {
-            Self::Dense(model) => model.accumulate(input, target),
-            Self::Cnn(model) => model.accumulate(input, target),
-        }
-    }
-    fn zero_grad(&mut self) {
-        match self {
-            Self::Dense(model) => model.zero_grad(),
-            Self::Cnn(model) => model.zero_grad(),
-        }
-    }
-    fn update(&mut self, lr_shift: u32, samples: usize) {
-        match self {
-            Self::Dense(model) => model.update(lr_shift, samples),
-            Self::Cnn(model) => model.update(lr_shift, samples),
-        }
-    }
     fn nonfinite_parameters(&self) -> usize {
         match self {
             Self::Dense(model) => model
@@ -682,15 +722,233 @@ impl Fp32Model {
             Self::Cnn(model) => model.nonfinite_parameters(),
         }
     }
+
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Dense(model) => {
+                let mut writer = integers::checkpoint::Writer::default();
+                writer.u32(0);
+                writer.bytes(&model.save_training_state()?);
+                Ok(writer.0)
+            }
+            Self::Cnn(model) => {
+                let mut writer = integers::checkpoint::Writer::default();
+                writer.u32(1);
+                writer.bytes(&model.save_training_state()?);
+                Ok(writer.0)
+            }
+        }
+    }
+
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        let mut reader = integers::checkpoint::Reader::new(state);
+        let tag = reader.u32().map_err(|e| e.to_string())?;
+        let blob = reader.blob().map_err(|e| e.to_string())?;
+        reader.finish().map_err(|e| e.to_string())?;
+        match (self, tag) {
+            (Self::Dense(model), 0) => model.load_training_state(blob),
+            (Self::Cnn(model), 1) => model.load_training_state(blob),
+            _ => Err("FP32 checkpoint backend/architecture mismatch".into()),
+        }
+    }
+}
+
+struct HeldOutRunner {
+    integer: Sequential,
+    fp32: Fp32Model,
+    backend: Backend,
+    treatment: Treatment,
+    adaptive: bool,
+    classes: usize,
+}
+
+impl integers::nn::training::TrainableModel for HeldOutRunner {
+    fn train_batch(
+        &mut self,
+        inputs: &Tensor,
+        labels: &[usize],
+        learning_rate_shift: u32,
+        profile_layers: bool,
+    ) -> Result<integers::nn::training::BatchReport, String> {
+        use integers::nn::training::BatchReport;
+        if inputs.shape.first().copied() != Some(labels.len())
+            || labels.is_empty()
+            || labels.iter().any(|&label| label >= self.classes)
+        {
+            return Err("invalid held-out training batch".into());
+        }
+        let started = Instant::now();
+        let correct = match self.backend {
+            Backend::Integer => {
+                self.integer.set_training(true);
+                self.integer.zero_grad();
+                let (correct, layers) = if profile_layers {
+                    let mut forward = vec![0; self.integer.layers.len()];
+                    let output = self.integer.forward_batch_timed(inputs, &mut forward);
+                    let target = Tensor::from_vec(
+                        labels
+                            .iter()
+                            .flat_map(|&label| {
+                                (0..self.classes).map(move |class| {
+                                    Dyadic::new(if class == label { 127 } else { 0 }, SHIFT)
+                                })
+                            })
+                            .collect(),
+                        vec![labels.len(), self.classes],
+                    );
+                    let mut correct = 0;
+                    let gradient = if self.treatment.ce() {
+                        integers::nn::research::cross_entropy(&output, labels).1
+                    } else if self.adaptive {
+                        integers::nn::research::mse_gradient(&output, &target)
+                    } else {
+                        output
+                            .iter()
+                            .zip(target.iter())
+                            .map(|(y, t)| {
+                                Tensor::from_vec(mse_grad(y.data, t.data), y.shape.to_vec())
+                            })
+                            .collect()
+                    };
+                    for (row, &label) in output.iter().zip(labels) {
+                        correct += usize::from(argmax(row.data) == label);
+                    }
+                    let mut backward = vec![0; self.integer.layers.len()];
+                    let mut update = vec![0; self.integer.layers.len()];
+                    self.integer.backward_batch_timed(&gradient, &mut backward);
+                    self.integer.update_timed(learning_rate_shift, &mut update);
+                    let layers = self
+                        .integer
+                        .layers
+                        .iter()
+                        .enumerate()
+                        .map(|(index, layer)| {
+                            (
+                                format!("{}[{index}]", layer.name()),
+                                forward[index] + backward[index] + update[index],
+                            )
+                        })
+                        .collect();
+                    (correct, layers)
+                } else {
+                    let output = self.integer.forward_batch(inputs);
+                    let target = Tensor::from_vec(
+                        labels
+                            .iter()
+                            .flat_map(|&label| {
+                                (0..self.classes).map(move |class| {
+                                    Dyadic::new(if class == label { 127 } else { 0 }, SHIFT)
+                                })
+                            })
+                            .collect(),
+                        vec![labels.len(), self.classes],
+                    );
+                    let gradient = if self.treatment.ce() {
+                        integers::nn::research::cross_entropy(&output, labels).1
+                    } else if self.adaptive {
+                        integers::nn::research::mse_gradient(&output, &target)
+                    } else {
+                        output
+                            .iter()
+                            .zip(target.iter())
+                            .map(|(y, t)| {
+                                Tensor::from_vec(mse_grad(y.data, t.data), y.shape.to_vec())
+                            })
+                            .collect()
+                    };
+                    let correct = output
+                        .iter()
+                        .zip(labels)
+                        .filter(|(row, label)| argmax(row.data) == **label)
+                        .count();
+                    self.integer.backward_batch(&gradient);
+                    self.integer.update(learning_rate_shift);
+                    (correct, Vec::new())
+                };
+                return Ok(BatchReport {
+                    correct,
+                    loss_sum: 0.0,
+                    layer_ns: layers,
+                });
+            }
+            Backend::Fp32 => {
+                let targets: Vec<_> = labels
+                    .iter()
+                    .map(|&label| {
+                        let mut target = vec![0.0; self.classes];
+                        target[label] = 1.0;
+                        target
+                    })
+                    .collect();
+                match &mut self.fp32 {
+                    Fp32Model::Dense(model) => {
+                        model.zero_grad();
+                        let mut correct = 0;
+                        for ((row, target), &label) in inputs
+                            .data
+                            .chunks_exact(inputs.data.len() / labels.len())
+                            .zip(&targets)
+                            .zip(labels)
+                        {
+                            let input: Vec<_> = row.iter().copied().map(decoded).collect();
+                            if model.accumulate(&input, target) == label {
+                                correct += 1;
+                            }
+                        }
+                        model.update(learning_rate_shift, labels.len());
+                        correct
+                    }
+                    Fp32Model::Cnn(model) => {
+                        model.zero_grad();
+                        let inputs: Vec<Vec<f32>> = inputs
+                            .data
+                            .chunks_exact(inputs.data.len() / labels.len())
+                            .map(|row| row.iter().copied().map(decoded).collect())
+                            .collect();
+                        let predictions =
+                            model.accumulate_batch(inputs, &targets, self.treatment.ce());
+                        model.update(learning_rate_shift, labels.len());
+                        predictions
+                            .into_iter()
+                            .zip(labels)
+                            .filter(|(prediction, label)| prediction == *label)
+                            .count()
+                    }
+                }
+            }
+        };
+        Ok(BatchReport {
+            correct,
+            loss_sum: 0.0,
+            layer_ns: if profile_layers {
+                vec![("held-out::fp32".to_string(), started.elapsed().as_nanos())]
+            } else {
+                Vec::new()
+            },
+        })
+    }
+
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        let mut writer = integers::checkpoint::Writer::default();
+        writer.bytes(&self.integer.save_training_state()?);
+        writer.bytes(&self.fp32.save_training_state()?);
+        Ok(writer.0)
+    }
+
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        let mut reader = integers::checkpoint::Reader::new(state);
+        self.integer
+            .load_training_state(reader.blob().map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        self.fp32
+            .load_training_state(reader.blob().map_err(|e| e.to_string())?)?;
+        reader.finish().map_err(|e| e.to_string())
+    }
 }
 
 fn float_row(ds: &Dataset, i: usize) -> Vec<f32> {
     ds.get_input(i).data.iter().copied().map(decoded).collect()
 }
-fn float_target(ds: &Dataset, i: usize) -> Vec<f32> {
-    ds.get_target(i).data.iter().copied().map(decoded).collect()
-}
-
 struct Evaluation {
     correct: usize,
     predicted_counts: Vec<usize>,
@@ -814,65 +1072,30 @@ fn pct(correct: usize, size: usize) -> f64 {
     100.0 * correct as f64 / size as f64
 }
 
-#[derive(Default)]
-struct TrainingProfile {
-    preparation_ns: u128,
-    zero_grad_ns: u128,
-    forward_ns: u128,
-    loss_metrics_ns: u128,
-    backward_ns: u128,
-    update_ns: u128,
-    batches: usize,
-    samples: usize,
-    backward_layer_ns: Vec<u128>,
-    backward_layer_names: Vec<&'static str>,
-}
-
-fn timed<T>(elapsed_ns: &mut u128, operation: impl FnOnce() -> T) -> T {
-    let started = Instant::now();
-    let result = operation();
-    *elapsed_ns += started.elapsed().as_nanos();
-    result
-}
-
-impl TrainingProfile {
-    fn json(&self, wall_ns: u128) -> String {
-        let measured = self.preparation_ns
-            + self.zero_grad_ns
-            + self.forward_ns
-            + self.loss_metrics_ns
-            + self.backward_ns
-            + self.update_ns;
-        // Unaccounted time includes shuffle, loop and timer overhead.
-        let other_ns = wall_ns.saturating_sub(measured);
-        let layers = self
-            .backward_layer_ns
-            .iter()
-            .zip(&self.backward_layer_names)
-            .enumerate()
-            .map(|(index, (elapsed_ns, name))| {
-                format!(
-                    "{{\"index\":{},\"name\":\"{}\",\"elapsed_ns\":{}}}",
-                    index, name, elapsed_ns
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        format!(
-            "{{\"schema\":1,\"clock\":\"Instant\",\"unit\":\"ns\",\"batches\":{},\"samples\":{},\"training_wall_ns\":{},\"preparation_ns\":{},\"zero_grad_ns\":{},\"forward_ns\":{},\"loss_metrics_ns\":{},\"backward_ns\":{},\"update_ns\":{},\"other_ns\":{},\"backward_layers\":[{}]}}",
-            self.batches,
-            self.samples,
-            wall_ns,
-            self.preparation_ns,
-            self.zero_grad_ns,
-            self.forward_ns,
-            self.loss_metrics_ns,
-            self.backward_ns,
-            self.update_ns,
-            other_ns,
-            layers
-        )
+fn held_out_fingerprint(data: &ExperimentData, cfg: &Config) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for (tensor, labels) in [
+        (&data.pool.inputs, data.pool.labels.as_slice()),
+        (&data.test.inputs, data.test.labels.as_slice()),
+    ] {
+        for value in &tensor.data {
+            for byte in value
+                .v
+                .to_le_bytes()
+                .into_iter()
+                .chain(value.s.to_le_bytes())
+            {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        for &label in labels {
+            hash = (hash ^ u64::from(label)).wrapping_mul(0x100_0000_01b3);
+        }
     }
+    for &index in data.train_ids.iter().chain(&data.validation_ids) {
+        hash = (hash ^ index as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    hash ^ cfg.seed ^ cfg.split_seed
 }
 
 struct Epoch {
@@ -892,7 +1115,551 @@ struct Epoch {
     validation_max_abs: f64,
     nonfinite_fp32_params: Option<usize>,
 }
-fn main() {
+#[test]
+fn held_out_adapters_profile_budget_and_resume_integer_and_fp32() {
+    use integers::nn::training::{TrainableModel, Trainer, TrainingCheckpoint};
+    use std::time::Duration;
+
+    let inputs = Tensor::from_vec(
+        [3, -1, 2, 4, 0, 5, -2, 1, 4, 3, 0, -1, -3, 2, 5, 1]
+            .into_iter()
+            .map(|value| Dyadic::new(value, SHIFT))
+            .collect(),
+        vec![4, 4],
+    );
+    let labels = [0usize, 1, 2, 1];
+    let run_epoch = |model: &mut HeldOutRunner, order: &[usize]| {
+        Trainer::new(2, None, true)
+            .train_epoch(model, order, &labels, LR_SHIFT, |rows| {
+                Tensor::from_vec(
+                    rows.iter()
+                        .flat_map(|&row| inputs.data[row * 4..(row + 1) * 4].iter().copied())
+                        .collect(),
+                    vec![rows.len(), 4],
+                )
+            })
+            .unwrap()
+    };
+
+    for (backend_name, backend) in [("integer", Backend::Integer), ("fp32", Backend::Fp32)] {
+        let make = || {
+            let (integer, dense) = build_models(9917, &[4, 4, 3]);
+            HeldOutRunner {
+                integer,
+                fp32: Fp32Model::Dense(dense),
+                backend,
+                treatment: Treatment::Plain,
+                adaptive: false,
+                classes: 3,
+            }
+        };
+        let order = [0, 1, 2, 3];
+        trainer_conformance::assert_trainer_conformance(
+            &format!("heldout-dense-{backend_name}"),
+            make,
+            &order,
+            &labels,
+            2,
+            LR_SHIFT,
+            || {
+                let inputs = &inputs;
+                move |rows: &[usize]| {
+                    Tensor::from_vec(
+                        rows.iter()
+                            .flat_map(|&row| inputs.data[row * 4..row * 4 + 4].iter().copied())
+                            .collect(),
+                        vec![rows.len(), 4],
+                    )
+                }
+            },
+            || seed_rng(9917),
+            || integers::rng::rng_state().to_le_bytes().to_vec(),
+            |state| {
+                integers::rng::restore_rng_state(u64::from_le_bytes(
+                    state.try_into().map_err(|_| "bad RNG state".to_string())?,
+                ))
+                .map_err(str::to_owned)
+            },
+        );
+        seed_rng(9917);
+        let mut uninterrupted = make();
+        let first = run_epoch(&mut uninterrupted, &[0, 1, 2, 3]);
+        assert_eq!(first.batches, 2);
+        assert!(!first.layer_ns.is_empty());
+        let checkpoint = TrainingCheckpoint::capture(
+            &uninterrupted,
+            1,
+            integers::rng::rng_state().to_le_bytes().to_vec(),
+        )
+        .unwrap();
+        run_epoch(&mut uninterrupted, &[3, 2, 1, 0]);
+        let expected = uninterrupted.save_training_state().unwrap();
+
+        seed_rng(9917);
+        let mut stopped = make();
+        let budget = Trainer::new(2, Some(Duration::ZERO), true);
+        budget
+            .train_epoch(&mut stopped, &[0, 1, 2, 3], &labels, LR_SHIFT, |rows| {
+                Tensor::from_vec(
+                    rows.iter()
+                        .flat_map(|&row| inputs.data[row * 4..(row + 1) * 4].iter().copied())
+                        .collect(),
+                    vec![rows.len(), 4],
+                )
+            })
+            .unwrap();
+        assert!(budget.budget_expired());
+        let stopped_checkpoint = TrainingCheckpoint::capture(
+            &stopped,
+            1,
+            integers::rng::rng_state().to_le_bytes().to_vec(),
+        )
+        .unwrap();
+        let checkpoint_config = format!("held-out-dense-test|backend={backend_name}");
+        let checkpoint_path = std::env::temp_dir().join(format!(
+            "integers-heldout-dense-{}-{backend_name}.bin",
+            std::process::id()
+        ));
+        stopped_checkpoint
+            .save(&checkpoint_path, &checkpoint_config)
+            .unwrap();
+        let stopped_checkpoint =
+            TrainingCheckpoint::load(&checkpoint_path, &checkpoint_config).unwrap();
+
+        seed_rng(9917);
+        let mut resumed = make();
+        stopped_checkpoint.restore(&mut resumed).unwrap();
+        integers::rng::restore_rng_state(u64::from_le_bytes(
+            stopped_checkpoint
+                .sampler_state
+                .as_slice()
+                .try_into()
+                .unwrap(),
+        ))
+        .unwrap();
+        let second = run_epoch(&mut resumed, &[3, 2, 1, 0]);
+        assert!(!second.layer_ns.is_empty());
+        assert_eq!(resumed.save_training_state().unwrap(), expected);
+        assert_eq!(checkpoint.next_epoch, 1);
+        std::fs::remove_file(checkpoint_path).unwrap();
+    }
+
+    // Exercise the held-out CNN reference adapter (the dense pair above also
+    // exercises the native Sequential and dense FP32 state codecs).
+    let cnn_inputs = Tensor::from_vec(
+        (0..2 * 784)
+            .map(|index| Dyadic::new((index as i32 % 31) - 15, SHIFT))
+            .collect(),
+        vec![2, 784],
+    );
+    let cnn_labels = [1usize, 2];
+    let make_cnn = || {
+        let (integer, reference) = cnn_reference::build_models(781);
+        HeldOutRunner {
+            integer,
+            fp32: Fp32Model::Cnn(reference),
+            backend: Backend::Fp32,
+            treatment: Treatment::Plain,
+            adaptive: false,
+            classes: 10,
+        }
+    };
+    trainer_conformance::assert_trainer_conformance(
+        "heldout-classic-cnn-fp32",
+        make_cnn,
+        &[0, 1],
+        &cnn_labels,
+        2,
+        LR_SHIFT,
+        || {
+            let inputs = &cnn_inputs;
+            move |rows: &[usize]| {
+                Tensor::from_vec(
+                    rows.iter()
+                        .flat_map(|&row| inputs.data[row * 784..(row + 1) * 784].iter().copied())
+                        .collect(),
+                    vec![rows.len(), 784],
+                )
+            }
+        },
+        || seed_rng(781),
+        || integers::rng::rng_state().to_le_bytes().to_vec(),
+        |state| {
+            integers::rng::restore_rng_state(u64::from_le_bytes(
+                state.try_into().map_err(|_| "bad RNG state".to_string())?,
+            ))
+            .map_err(str::to_owned)
+        },
+    );
+    let run_cnn_epoch = |model: &mut HeldOutRunner, order: &[usize]| {
+        Trainer::new(2, None, true)
+            .train_epoch(model, order, &cnn_labels, LR_SHIFT, |rows| {
+                Tensor::from_vec(
+                    rows.iter()
+                        .flat_map(|&row| {
+                            cnn_inputs.data[row * 784..(row + 1) * 784].iter().copied()
+                        })
+                        .collect(),
+                    vec![rows.len(), 784],
+                )
+            })
+            .unwrap()
+    };
+    seed_rng(781);
+    let mut cnn_full = make_cnn();
+    assert!(!run_cnn_epoch(&mut cnn_full, &[0, 1]).layer_ns.is_empty());
+    let cnn_checkpoint = TrainingCheckpoint::capture(
+        &cnn_full,
+        1,
+        integers::rng::rng_state().to_le_bytes().to_vec(),
+    )
+    .unwrap();
+    run_cnn_epoch(&mut cnn_full, &[1, 0]);
+    let cnn_expected = cnn_full.save_training_state().unwrap();
+
+    seed_rng(781);
+    let mut cnn_stopped = make_cnn();
+    let cnn_budget = Trainer::new(2, Some(Duration::ZERO), true);
+    cnn_budget
+        .train_epoch(&mut cnn_stopped, &[0, 1], &cnn_labels, LR_SHIFT, |rows| {
+            Tensor::from_vec(
+                rows.iter()
+                    .flat_map(|&row| cnn_inputs.data[row * 784..(row + 1) * 784].iter().copied())
+                    .collect(),
+                vec![rows.len(), 784],
+            )
+        })
+        .unwrap();
+    assert!(cnn_budget.budget_expired());
+    let cnn_stopped_checkpoint = TrainingCheckpoint::capture(
+        &cnn_stopped,
+        1,
+        integers::rng::rng_state().to_le_bytes().to_vec(),
+    )
+    .unwrap();
+    let cnn_checkpoint_path =
+        std::env::temp_dir().join(format!("integers-heldout-cnn-{}.bin", std::process::id()));
+    cnn_stopped_checkpoint
+        .save(&cnn_checkpoint_path, "held-out-classic-cnn-test")
+        .unwrap();
+    let cnn_stopped_checkpoint =
+        TrainingCheckpoint::load(&cnn_checkpoint_path, "held-out-classic-cnn-test").unwrap();
+    seed_rng(781);
+    let mut cnn_resumed = make_cnn();
+    cnn_stopped_checkpoint.restore(&mut cnn_resumed).unwrap();
+    integers::rng::restore_rng_state(u64::from_le_bytes(
+        cnn_stopped_checkpoint
+            .sampler_state
+            .as_slice()
+            .try_into()
+            .unwrap(),
+    ))
+    .unwrap();
+    assert!(!run_cnn_epoch(&mut cnn_resumed, &[1, 0]).layer_ns.is_empty());
+    assert_eq!(cnn_resumed.save_training_state().unwrap(), cnn_expected);
+    assert_eq!(cnn_checkpoint.next_epoch, 1);
+    std::fs::remove_file(cnn_checkpoint_path).unwrap();
+
+    let make_integer_cnn = || {
+        let (integer, reference) = cnn_reference::build_depth_models(782, 4, false);
+        HeldOutRunner {
+            integer,
+            fp32: Fp32Model::Cnn(reference),
+            backend: Backend::Integer,
+            treatment: Treatment::Plain,
+            adaptive: false,
+            classes: 10,
+        }
+    };
+    seed_rng(782);
+    let mut integer_cnn_full = make_integer_cnn();
+    assert!(
+        !run_cnn_epoch(&mut integer_cnn_full, &[0, 1])
+            .layer_ns
+            .is_empty()
+    );
+    let integer_cnn_checkpoint = TrainingCheckpoint::capture(
+        &integer_cnn_full,
+        1,
+        integers::rng::rng_state().to_le_bytes().to_vec(),
+    )
+    .unwrap();
+    run_cnn_epoch(&mut integer_cnn_full, &[1, 0]);
+    let integer_cnn_expected = integer_cnn_full.save_training_state().unwrap();
+    seed_rng(782);
+    let mut integer_cnn_stopped = make_integer_cnn();
+    let integer_cnn_budget = Trainer::new(2, Some(Duration::ZERO), true);
+    integer_cnn_budget
+        .train_epoch(
+            &mut integer_cnn_stopped,
+            &[0, 1],
+            &cnn_labels,
+            LR_SHIFT,
+            |rows| {
+                Tensor::from_vec(
+                    rows.iter()
+                        .flat_map(|&row| {
+                            cnn_inputs.data[row * 784..(row + 1) * 784].iter().copied()
+                        })
+                        .collect(),
+                    vec![rows.len(), 784],
+                )
+            },
+        )
+        .unwrap();
+    assert!(integer_cnn_budget.budget_expired());
+    let integer_cnn_stopped_checkpoint = TrainingCheckpoint::capture(
+        &integer_cnn_stopped,
+        1,
+        integers::rng::rng_state().to_le_bytes().to_vec(),
+    )
+    .unwrap();
+    seed_rng(782);
+    let mut integer_cnn_resumed = make_integer_cnn();
+    integer_cnn_stopped_checkpoint
+        .restore(&mut integer_cnn_resumed)
+        .unwrap();
+    integers::rng::restore_rng_state(u64::from_le_bytes(
+        integer_cnn_stopped_checkpoint
+            .sampler_state
+            .as_slice()
+            .try_into()
+            .unwrap(),
+    ))
+    .unwrap();
+    assert!(
+        !run_cnn_epoch(&mut integer_cnn_resumed, &[1, 0])
+            .layer_ns
+            .is_empty()
+    );
+    assert_eq!(
+        integer_cnn_resumed.save_training_state().unwrap(),
+        integer_cnn_expected
+    );
+    assert_eq!(integer_cnn_checkpoint.next_epoch, 1);
+}
+
+#[test]
+fn held_out_depth_architecture_backend_matrix_profiles_budgets_and_resumes() {
+    use integers::nn::training::{TrainableModel, Trainer, TrainingCheckpoint};
+    use std::time::Duration;
+
+    let input = Tensor::from_vec(
+        (0..2 * 784)
+            .map(|index| Dyadic::new((index as i32 % 29) - 14, SHIFT))
+            .collect(),
+        vec![2, 784],
+    );
+    let labels = [1usize, 2];
+    let prepare = |rows: &[usize]| {
+        Tensor::from_vec(
+            rows.iter()
+                .flat_map(|&row| input.data[row * 784..(row + 1) * 784].iter().copied())
+                .collect(),
+            vec![rows.len(), 784],
+        )
+    };
+
+    let mut scenarios = vec![
+        (
+            "classic-cnn",
+            None,
+            "integer",
+            Backend::Integer,
+            false,
+            Treatment::Plain,
+        ),
+        (
+            "classic-cnn",
+            None,
+            "fp32",
+            Backend::Fp32,
+            false,
+            Treatment::Plain,
+        ),
+    ];
+    for depth in [4, 8, 12, 16, 20] {
+        scenarios.extend([
+            (
+                "depth-cnn",
+                Some(depth),
+                "integer",
+                Backend::Integer,
+                false,
+                Treatment::Plain,
+            ),
+            (
+                "depth-cnn",
+                Some(depth),
+                "adaptive",
+                Backend::Integer,
+                true,
+                Treatment::Plain,
+            ),
+            (
+                "depth-cnn",
+                Some(depth),
+                "fp32",
+                Backend::Fp32,
+                false,
+                Treatment::Plain,
+            ),
+        ]);
+    }
+    for depth in [4, 8, 12, 16, 20] {
+        for treatment in [
+            Treatment::BatchNorm,
+            Treatment::Residual,
+            Treatment::CrossEntropy,
+            Treatment::Combined,
+        ] {
+            scenarios.extend([
+                (
+                    "depth-cnn-treatment",
+                    Some(depth),
+                    "adaptive",
+                    Backend::Integer,
+                    true,
+                    treatment,
+                ),
+                (
+                    "depth-cnn-treatment",
+                    Some(depth),
+                    "fp32",
+                    Backend::Fp32,
+                    true,
+                    treatment,
+                ),
+            ]);
+        }
+    }
+    for (case_index, (architecture, depth, backend_name, backend, adaptive, treatment)) in
+        scenarios.into_iter().enumerate()
+    {
+        let treatment_seed = match treatment {
+            Treatment::Plain => 0,
+            Treatment::BatchNorm => 1,
+            Treatment::Residual => 2,
+            Treatment::CrossEntropy => 3,
+            Treatment::Combined => 4,
+        };
+        let seed = 0xD000
+            + depth.unwrap_or(2) as u64 * 100
+            + treatment_seed * 10
+            + match backend_name {
+                "integer" => 0,
+                "adaptive" => 1,
+                _ => 2,
+            };
+        let make = || {
+            let (integer, reference) = if let Some(depth) = depth {
+                cnn_reference::build_depth_variant(seed, depth, adaptive, treatment)
+            } else {
+                cnn_reference::build_models(seed)
+            };
+            HeldOutRunner {
+                integer,
+                fp32: Fp32Model::Cnn(reference),
+                backend,
+                treatment,
+                adaptive,
+                classes: 10,
+            }
+        };
+        let train_epoch = |model: &mut HeldOutRunner, order: &[usize]| {
+            Trainer::new(2, None, true)
+                .train_epoch(model, order, &labels, LR_SHIFT, &prepare)
+                .unwrap()
+        };
+        let conformance_case =
+            format!("{architecture}-depth-{depth:?}-{backend_name}-treatment-{treatment_seed}");
+        trainer_conformance::assert_trainer_conformance(
+            &conformance_case,
+            make,
+            &[0, 1],
+            &labels,
+            2,
+            LR_SHIFT,
+            || {
+                let prepare = &prepare;
+                move |rows: &[usize]| prepare(rows)
+            },
+            || seed_rng(seed),
+            || integers::rng::rng_state().to_le_bytes().to_vec(),
+            |state| {
+                integers::rng::restore_rng_state(u64::from_le_bytes(
+                    state.try_into().map_err(|_| "bad RNG state".to_string())?,
+                ))
+                .map_err(str::to_owned)
+            },
+        );
+        seed_rng(seed);
+        let mut uninterrupted = make();
+        let first = train_epoch(&mut uninterrupted, &[0, 1]);
+        assert!(
+            !first.layer_ns.is_empty(),
+            "architecture={architecture} depth={depth:?} backend={backend_name}: missing profile"
+        );
+        let checkpoint = TrainingCheckpoint::capture(
+            &uninterrupted,
+            1,
+            integers::rng::rng_state().to_le_bytes().to_vec(),
+        )
+        .unwrap();
+        train_epoch(&mut uninterrupted, &[1, 0]);
+        let expected = uninterrupted.save_training_state().unwrap();
+
+        seed_rng(seed);
+        let mut stopped = make();
+        let budget = Trainer::new(2, Some(Duration::ZERO), true);
+        let stopped_report = budget
+            .train_epoch(&mut stopped, &[0, 1], &labels, LR_SHIFT, &prepare)
+            .unwrap();
+        assert!(!stopped_report.layer_ns.is_empty());
+        assert!(budget.budget_expired());
+        let stopped_checkpoint = TrainingCheckpoint::capture(
+            &stopped,
+            1,
+            integers::rng::rng_state().to_le_bytes().to_vec(),
+        )
+        .unwrap();
+        let checkpoint_config = format!(
+            "{architecture}|depth={depth:?}|backend={backend_name}|treatment={treatment_seed}|adaptive={adaptive}"
+        );
+        let checkpoint_path = std::env::temp_dir().join(format!(
+            "integers-heldout-resume-{}-{case_index}.bin",
+            std::process::id()
+        ));
+        stopped_checkpoint
+            .save(&checkpoint_path, &checkpoint_config)
+            .unwrap();
+        let stopped_checkpoint =
+            TrainingCheckpoint::load(&checkpoint_path, &checkpoint_config).unwrap();
+
+        seed_rng(seed);
+        let mut resumed = make();
+        stopped_checkpoint.restore(&mut resumed).unwrap();
+        integers::rng::restore_rng_state(u64::from_le_bytes(
+            stopped_checkpoint
+                .sampler_state
+                .as_slice()
+                .try_into()
+                .unwrap(),
+        ))
+        .unwrap();
+        let resumed_report = train_epoch(&mut resumed, &[1, 0]);
+        assert!(!resumed_report.layer_ns.is_empty());
+        assert_eq!(
+            resumed.save_training_state().unwrap(),
+            expected,
+            "architecture={architecture} depth={depth:?} backend={backend_name}: resumed state differs"
+        );
+        assert_eq!(checkpoint.next_epoch, 1);
+        std::fs::remove_file(checkpoint_path).unwrap();
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let load_start = Instant::now();
     let cfg = Config::parse();
     let mut data = load_data(&cfg);
@@ -926,7 +1693,7 @@ fn main() {
             | Architecture::Cnn20,
         ) => vec![784, 200, 64, 10],
     };
-    let (mut integer, mut fp32) = match cfg.architecture {
+    let (integer, fp32) = match cfg.architecture {
         Architecture::Dense => {
             let (model, reference) = build_models(cfg.seed, &dims);
             (model, Fp32Model::Dense(reference))
@@ -957,137 +1724,108 @@ fn main() {
         }
     };
     let model_initialization_ms = model_start.elapsed().as_millis();
+    let mut runner = HeldOutRunner {
+        integer,
+        fp32,
+        backend: cfg.backend,
+        treatment: cfg.treatment,
+        adaptive: cfg.adaptive,
+        classes: data.pool.n_classes,
+    };
+    let budget = env::var("INTEGER_TIME_BUDGET_SECS")
+        .ok()
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .expect("invalid INTEGER_TIME_BUDGET_SECS")
+        })
+        .map(std::time::Duration::from_secs);
+    let checkpoint_path = env::var_os("INTEGER_CHECKPOINT_PATH").map(PathBuf::from);
+    let resume = env::var("INTEGER_RESUME").is_ok_and(|value| value == "1");
+    let task_key = if cfg.task == Task::Iris {
+        "iris"
+    } else {
+        "mnist"
+    };
+    let checkpoint_config = format!(
+        "held-out-v1|dataset={task_key}|backend={:?}|architecture={:?}|treatment={:?}|adaptive={}|seed={}|split_seed={}|epochs={}|batch={}|lr={}|train_limit={:?}|validation_limit={:?}|fingerprint={:016x}",
+        cfg.backend,
+        cfg.architecture,
+        cfg.treatment,
+        cfg.adaptive,
+        cfg.seed,
+        cfg.split_seed,
+        cfg.epochs,
+        cfg.batch,
+        cfg.lr_shift,
+        cfg.train_limit,
+        cfg.validation_limit,
+        held_out_fingerprint(&data, &cfg)
+    );
+    let first_epoch = if resume {
+        let checkpoint = integers::nn::training::TrainingCheckpoint::load(
+            checkpoint_path
+                .as_deref()
+                .ok_or("INTEGER_RESUME=1 requires INTEGER_CHECKPOINT_PATH")?,
+            &checkpoint_config,
+        )?;
+        checkpoint
+            .restore(&mut runner)
+            .map_err(std::io::Error::other)?;
+        integers::rng::restore_rng_state(u64::from_le_bytes(
+            checkpoint.sampler_state.as_slice().try_into()?,
+        ))
+        .map_err(std::io::Error::other)?;
+        checkpoint.next_epoch
+    } else {
+        0
+    };
+    let labels: Vec<_> = data
+        .pool
+        .labels
+        .iter()
+        .map(|&label| usize::from(label))
+        .collect();
+    let trainer = integers::nn::training::Trainer::new(cfg.batch, budget, cfg.profile_training);
     let mut curve = Vec::new();
     let start = Instant::now();
-    for epoch in 0..cfg.epochs {
+    let mut budget_stopped = false;
+    for epoch in first_epoch..cfg.epochs {
         let epoch_start = Instant::now();
         let order = protocol::epoch_order(&data.train_ids, cfg.seed, epoch);
-        let mut correct = 0usize;
-        let mut profile = TrainingProfile::default();
-        if cfg.profile_training && cfg.backend == Backend::Integer {
-            profile.backward_layer_ns = vec![0; integer.layers.len()];
-            profile.backward_layer_names =
-                integer.layers.iter().map(|layer| layer.name()).collect();
-        }
-        match cfg.backend {
-            Backend::Integer => {
-                integer.set_training(true);
-                for ids in order.chunks(cfg.batch) {
-                    if cfg.profile_training {
-                        profile.batches += 1;
-                        profile.samples += ids.len();
-                        let (x, t) =
-                            timed(&mut profile.preparation_ns, || data.pool.minibatch(ids));
-                        timed(&mut profile.zero_grad_ns, || integer.zero_grad());
-                        let y = timed(&mut profile.forward_ns, || integer.forward_batch(&x));
-                        let gradient: Tensor = timed(&mut profile.loss_metrics_ns, || {
-                            for (sample, &idx) in y.iter().zip(ids) {
-                                if argmax(sample.data) == data.pool.labels[idx] as usize {
-                                    correct += 1;
-                                }
-                            }
-                            y.iter()
-                                .zip(t.iter())
-                                .map(|(y, t)| {
-                                    Tensor::from_vec(mse_grad(y.data, t.data), y.shape.to_vec())
-                                })
-                                .collect()
-                        });
-                        let started = Instant::now();
-                        integer.backward_batch_timed(&gradient, &mut profile.backward_layer_ns);
-                        profile.backward_ns += started.elapsed().as_nanos();
-                        timed(&mut profile.update_ns, || integer.update(cfg.lr_shift));
-                    } else {
-                        let (x, t) = data.pool.minibatch(ids);
-                        integer.zero_grad();
-                        let y = integer.forward_batch(&x);
-                        for (sample, &idx) in y.iter().zip(ids) {
-                            if argmax(sample.data) == data.pool.labels[idx] as usize {
-                                correct += 1;
-                            }
-                        }
-                        let gradient: Tensor = if cfg.treatment.ce() {
-                            let labels: Vec<_> =
-                                ids.iter().map(|&i| data.pool.labels[i] as usize).collect();
-                            integers::nn::research::cross_entropy(&y, &labels).1
-                        } else if cfg.adaptive {
-                            integers::nn::research::mse_gradient(&y, &t)
-                        } else {
-                            y.iter()
-                                .zip(t.iter())
-                                .map(|(y, t)| {
-                                    Tensor::from_vec(mse_grad(y.data, t.data), y.shape.to_vec())
-                                })
-                                .collect()
-                        };
-                        integer.backward_batch(&gradient);
-                        integer.update(cfg.lr_shift);
-                    }
-                }
-                integer.set_training(false);
-            }
-            Backend::Fp32 => {
-                for ids in order.chunks(cfg.batch) {
-                    if cfg.profile_training {
-                        profile.batches += 1;
-                        profile.samples += ids.len();
-                        let Fp32Model::Dense(model) = &mut fp32 else {
-                            unreachable!("profiling requires dense MLP");
-                        };
-                        timed(&mut profile.zero_grad_ns, || model.zero_grad());
-                        for &idx in ids {
-                            let (x, t) = timed(&mut profile.preparation_ns, || {
-                                (float_row(&data.pool, idx), float_target(&data.pool, idx))
-                            });
-                            if model.accumulate_profiled(&x, &t, &mut profile)
-                                == data.pool.labels[idx] as usize
-                            {
-                                correct += 1;
-                            }
-                        }
-                        timed(&mut profile.update_ns, || {
-                            model.update(cfg.lr_shift, ids.len())
-                        });
-                    } else if cfg.treatment != Treatment::Plain {
-                        let Fp32Model::Cnn(model) = &mut fp32 else {
-                            unreachable!()
-                        };
-                        model.zero_grad();
-                        let inputs = ids.iter().map(|&i| float_row(&data.pool, i)).collect();
-                        let targets: Vec<_> =
-                            ids.iter().map(|&i| float_target(&data.pool, i)).collect();
-                        let predictions =
-                            model.accumulate_batch(inputs, &targets, cfg.treatment.ce());
-                        for (pred, &idx) in predictions.into_iter().zip(ids) {
-                            correct += usize::from(pred == data.pool.labels[idx] as usize);
-                        }
-                        model.update(cfg.lr_shift, ids.len());
-                    } else {
-                        fp32.zero_grad();
-                        for &idx in ids {
-                            let x = float_row(&data.pool, idx);
-                            let t = float_target(&data.pool, idx);
-                            if fp32.accumulate(&x, &t) == data.pool.labels[idx] as usize {
-                                correct += 1;
-                            }
-                        }
-                        fp32.update(cfg.lr_shift, ids.len());
-                    }
-                }
-            }
-        }
+        let report = trainer
+            .train_epoch(&mut runner, &order, &labels, cfg.lr_shift, |ids| {
+                data.pool.minibatch(ids).0
+            })
+            .map_err(std::io::Error::other)?;
+        let correct = report.correct;
         let training_wall_ns = epoch_start.elapsed().as_nanos();
         let training_ms = training_wall_ns / 1_000_000;
         let training_profile_json = if cfg.profile_training {
-            assert_eq!(profile.samples, order.len());
-            profile.json(training_wall_ns)
+            let layers = report
+                .layer_ns
+                .iter()
+                .map(|(name, ns)| format!("{{\"name\":\"{name}\",\"elapsed_ns\":{ns}}}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                "{{\"schema\":2,\"clock\":\"Instant\",\"unit\":\"ns\",\"batches\":{},\"samples\":{},\"training_wall_ns\":{},\"input_prepare_ns\":{},\"model_train_ns\":{},\"layer_totals_inclusive\":true,\"layers\":[{}]}}",
+                report.batches,
+                report.samples,
+                training_wall_ns,
+                report.input_ns,
+                report.train_ns,
+                layers
+            )
         } else {
             "null".to_string()
         };
         let validation_start = Instant::now();
         let val = match cfg.backend {
-            Backend::Integer => accuracy_integer(&mut integer, &data.pool, &data.validation_ids),
-            Backend::Fp32 => accuracy_fp32(&mut fp32, &data.pool, &data.validation_ids),
+            Backend::Integer => {
+                accuracy_integer(&mut runner.integer, &data.pool, &data.validation_ids)
+            }
+            Backend::Fp32 => accuracy_fp32(&mut runner.fp32, &data.pool, &data.validation_ids),
         };
         let validation_ms = validation_start.elapsed().as_millis();
         let recall_json = format!(
@@ -1122,7 +1860,7 @@ fn main() {
             validation_extremes: val.extreme_outputs,
             validation_max_abs: val.max_abs_output,
             nonfinite_fp32_params: if cfg.backend == Backend::Fp32 {
-                Some(fp32_parameter_nonfinite(&fp32))
+                Some(fp32_parameter_nonfinite(&runner.fp32))
             } else {
                 None
             },
@@ -1153,18 +1891,34 @@ fn main() {
             );
         }
         curve.push(metric);
+        if let Some(path) = checkpoint_path.as_deref() {
+            integers::nn::training::TrainingCheckpoint::capture(
+                &runner,
+                epoch + 1,
+                integers::rng::rng_state().to_le_bytes().to_vec(),
+            )
+            .map_err(std::io::Error::other)?
+            .save(path, &checkpoint_config)?;
+        }
+        if trainer.budget_expired() {
+            println!("budget_stop next_epoch={}", epoch + 1);
+            budget_stopped = epoch + 1 < cfg.epochs;
+            break;
+        }
     }
     // Validation-only Iris/MNIST never reads or evaluates test data.
     // CI sample MNIST never evaluates the official test data. Full runs evaluate it
     // exactly once, after the fixed epoch budget has completed.
     let evaluation_start = Instant::now();
-    let test_correct = if cfg.ci_sample || cfg.validation_only {
+    let test_correct = if cfg.ci_sample || cfg.validation_only || budget_stopped {
         None
     } else {
         let test_ids: Vec<usize> = (0..data.test.len()).collect();
         Some(match cfg.backend {
-            Backend::Integer => accuracy_integer(&mut integer, &data.test, &test_ids).correct,
-            Backend::Fp32 => accuracy_fp32(&mut fp32, &data.test, &test_ids).correct,
+            Backend::Integer => {
+                accuracy_integer(&mut runner.integer, &data.test, &test_ids).correct
+            }
+            Backend::Fp32 => accuracy_fp32(&mut runner.fp32, &data.test, &test_ids).correct,
         })
     };
     let test_evaluation_ms = evaluation_start.elapsed().as_millis();
@@ -1263,4 +2017,5 @@ fn main() {
         fs::create_dir_all(parent).expect("create report directory");
     }
     fs::write(&cfg.report, payload).expect("write report JSON");
+    Ok(())
 }

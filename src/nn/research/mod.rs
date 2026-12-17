@@ -190,9 +190,12 @@ pub fn mse_gradient(scores: &Tensor, targets: &Tensor) -> Tensor {
     Block::pack(&delta, 30, &scores.shape, Precision::Adaptive(32)).tensor()
 }
 
-/// Identity shortcut around a shape-preserving integer Sequential.
+/// Identity or projected shortcut around an integer Sequential.
 pub struct Residual {
     body: Sequential,
+    projection: Option<Sequential>,
+    profiling: bool,
+    profile_ns: Vec<(String, u128)>,
 }
 impl Residual {
     pub fn new(body: Sequential) -> Self {
@@ -201,7 +204,24 @@ impl Residual {
                 .iter()
                 .all(|l| l.training_arithmetic() == TrainingArithmetic::IntegerOnly)
         );
-        Self { body }
+        Self {
+            body,
+            projection: None,
+            profiling: false,
+            profile_ns: Vec::new(),
+        }
+    }
+    /// Train both paths on the same input. Their output shapes must match.
+    pub fn with_projection(body: Sequential, projection: Sequential) -> Self {
+        let mut block = Self::new(body);
+        assert!(
+            projection
+                .layers
+                .iter()
+                .all(|l| l.training_arithmetic() == TrainingArithmetic::IntegerOnly)
+        );
+        block.projection = Some(projection);
+        block
     }
 }
 fn sum(a: &Tensor, b: Tensor) -> Tensor {
@@ -217,19 +237,161 @@ fn sum(a: &Tensor, b: Tensor) -> Tensor {
 }
 impl Module for Residual {
     common!();
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        let mut writer = crate::checkpoint::Writer::default();
+        writer.bytes(&self.body.save_training_state()?);
+        writer.u64(self.projection.is_some() as u64);
+        if let Some(projection) = &self.projection {
+            writer.bytes(&projection.save_training_state()?);
+        }
+        Ok(writer.0)
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        let mut reader = crate::checkpoint::Reader::new(state);
+        self.body.load_training_state(reader.blob()?)?;
+        let has_projection = reader.u64()? != 0;
+        if has_projection != self.projection.is_some() {
+            return Err("residual checkpoint projection mismatch".into());
+        }
+        if let Some(projection) = &mut self.projection {
+            projection.load_training_state(reader.blob()?)?;
+        }
+        reader.finish()
+    }
+    fn set_profile_enabled(&mut self, enabled: bool) {
+        self.profiling = enabled;
+        self.profile_ns.clear();
+        self.body.set_profile_enabled(enabled);
+        if let Some(projection) = &mut self.projection {
+            projection.set_profile_enabled(enabled);
+        }
+    }
+    fn take_profile_ns(&mut self) -> Vec<(String, u128)> {
+        let mut timings = std::mem::take(&mut self.profile_ns);
+        timings.extend(self.body.take_nested_profile_ns("body"));
+        if let Some(projection) = &mut self.projection {
+            timings.extend(projection.take_nested_profile_ns("projection"));
+        }
+        timings
+    }
     fn forward_batch(&mut self, x: &Tensor) -> Tensor {
-        sum(x, self.body.forward_batch(x))
+        let y = if self.profiling {
+            let mut layer_ns = vec![0; self.body.layers.len()];
+            let output = self.body.forward_batch_timed(x, &mut layer_ns);
+            self.profile_ns.extend(
+                self.body
+                    .layers
+                    .iter()
+                    .zip(layer_ns)
+                    .enumerate()
+                    .map(|(i, (layer, ns))| (format!("body/{}[{i}]/forward", layer.name()), ns)),
+            );
+            output
+        } else {
+            self.body.forward_batch(x)
+        };
+        match &mut self.projection {
+            Some(p) if self.profiling => {
+                let mut layer_ns = vec![0; p.layers.len()];
+                let projected = p.forward_batch_timed(x, &mut layer_ns);
+                self.profile_ns
+                    .extend(
+                        p.layers
+                            .iter()
+                            .zip(layer_ns)
+                            .enumerate()
+                            .map(|(i, (layer, ns))| {
+                                (format!("projection/{}[{i}]/forward", layer.name()), ns)
+                            }),
+                    );
+                sum(&projected, y)
+            }
+            Some(p) => sum(&p.forward_batch(x), y),
+            None => sum(x, y),
+        }
     }
     fn backward_batch(&mut self, g: &Tensor) -> Tensor {
-        sum(g, self.body.backward_batch_with_input_grad(g))
+        let dx = if self.profiling {
+            let mut layer_ns = vec![0; self.body.layers.len()];
+            let input_grad = self
+                .body
+                .backward_batch_timed_with_input_grad(g, &mut layer_ns);
+            self.profile_ns.extend(
+                self.body
+                    .layers
+                    .iter()
+                    .zip(layer_ns)
+                    .enumerate()
+                    .map(|(i, (layer, ns))| (format!("body/{}[{i}]/backward", layer.name()), ns)),
+            );
+            input_grad
+        } else {
+            self.body.backward_batch_with_input_grad(g)
+        };
+        match &mut self.projection {
+            Some(p) if self.profiling => {
+                let mut layer_ns = vec![0; p.layers.len()];
+                let input_grad = p.backward_batch_timed_with_input_grad(g, &mut layer_ns);
+                self.profile_ns
+                    .extend(
+                        p.layers
+                            .iter()
+                            .zip(layer_ns)
+                            .enumerate()
+                            .map(|(i, (layer, ns))| {
+                                (format!("projection/{}[{i}]/backward", layer.name()), ns)
+                            }),
+                    );
+                sum(&input_grad, dx)
+            }
+            Some(p) => sum(&p.backward_batch_with_input_grad(g), dx),
+            None => sum(g, dx),
+        }
     }
     fn update(&mut self, lr: u32) {
-        self.body.update(lr)
+        if self.profiling {
+            let mut layer_ns = vec![0; self.body.layers.len()];
+            self.body.update_timed(lr, &mut layer_ns);
+            self.profile_ns.extend(
+                self.body
+                    .layers
+                    .iter()
+                    .zip(layer_ns)
+                    .enumerate()
+                    .map(|(i, (layer, ns))| (format!("body/{}[{i}]/update", layer.name()), ns)),
+            );
+        } else {
+            self.body.update(lr);
+        }
+        if let Some(p) = &mut self.projection {
+            if self.profiling {
+                let mut layer_ns = vec![0; p.layers.len()];
+                p.update_timed(lr, &mut layer_ns);
+                self.profile_ns
+                    .extend(
+                        p.layers
+                            .iter()
+                            .zip(layer_ns)
+                            .enumerate()
+                            .map(|(i, (layer, ns))| {
+                                (format!("projection/{}[{i}]/update", layer.name()), ns)
+                            }),
+                    );
+            } else {
+                p.update(lr);
+            }
+        }
     }
     fn zero_grad(&mut self) {
-        self.body.zero_grad()
+        self.body.zero_grad();
+        if let Some(p) = &mut self.projection {
+            p.zero_grad();
+        }
     }
     fn set_training(&mut self, t: bool) {
-        self.body.set_training(t)
+        self.body.set_training(t);
+        if let Some(p) = &mut self.projection {
+            p.set_training(t);
+        }
     }
 }

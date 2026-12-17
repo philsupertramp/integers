@@ -63,6 +63,7 @@ mod activations;
 pub use activations::{ReLU, Softmax};
 
 mod regularization;
+pub mod training;
 pub use regularization::{BatchNorm1D, BatchNorm2D, Dropout, MaxPool2D};
 
 mod conv;
@@ -149,6 +150,21 @@ pub trait Module {
     /// Toggle training / eval mode.  Only meaningful for stochastic layers
     /// (Dropout, BatchNorm).  Default: no-op.
     fn set_training(&mut self, _training: bool) {}
+
+    /// Opaque training state at an optimizer/epoch boundary. Implementations
+    /// must include parameters and optimizer/running-statistic state.
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        Err(format!("{} does not support checkpoints", self.name()))
+    }
+    fn load_training_state(&mut self, _state: &[u8]) -> Result<(), String> {
+        Err(format!("{} does not support checkpoints", self.name()))
+    }
+    /// Enable optional nested profiling for composite modules.
+    fn set_profile_enabled(&mut self, _enabled: bool) {}
+    /// Return and clear timings for work performed inside a composite module.
+    fn take_profile_ns(&mut self) -> Vec<(String, u128)> {
+        Vec::new()
+    }
 }
 
 // ─── Sequential ───────────────────────────────────────────────────────────────
@@ -204,6 +220,31 @@ impl Sequential {
         self.layers.push(Box::new(layer));
     }
 
+    /// Save a model at a safe boundary (no forward/backward in progress).
+    pub fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        let mut writer = crate::checkpoint::Writer::default();
+        writer.u64(self.layers.len() as u64);
+        for layer in &self.layers {
+            writer.bytes(layer.name().as_bytes());
+            writer.bytes(&layer.save_training_state()?);
+        }
+        Ok(writer.0)
+    }
+
+    /// Restore into a freshly constructed model of the same architecture.
+    pub fn load_training_state(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let mut reader = crate::checkpoint::Reader::new(bytes);
+        reader.expect_len(self.layers.len())?;
+        for layer in &mut self.layers {
+            let name = reader.blob()?;
+            if name != layer.name().as_bytes() {
+                return Err(format!("checkpoint layer mismatch at '{}'", layer.name()));
+            }
+            layer.load_training_state(reader.blob()?)?;
+        }
+        reader.finish()
+    }
+
     /// Per-sample forward — use for inference.
     pub fn forward(&mut self, input: &TensorView) -> Tensor {
         self.check_integer_backend();
@@ -230,6 +271,24 @@ impl Sequential {
         let mut x: Tensor = inputs.clone();
         for layer in &mut self.layers {
             x = layer.forward_batch(&x);
+        }
+        x
+    }
+
+    /// Forward batch while accumulating wall-clock nanoseconds per layer.
+    /// This is a diagnostic (timer overhead included), not a cycle counter.
+    pub fn forward_batch_timed(&mut self, inputs: &Tensor, layer_ns: &mut [u128]) -> Tensor {
+        self.check_integer_backend();
+        assert_eq!(
+            layer_ns.len(),
+            self.layers.len(),
+            "layer timing count mismatch"
+        );
+        let mut x = inputs.clone();
+        for (index, layer) in self.layers.iter_mut().enumerate() {
+            let started = Instant::now();
+            x = layer.forward_batch(&x);
+            layer_ns[index] += started.elapsed().as_nanos();
         }
         x
     }
@@ -313,6 +372,41 @@ impl Sequential {
         for layer in &mut self.layers {
             layer.update(lr_shift);
         }
+    }
+
+    /// Update while accumulating wall-clock nanoseconds per layer.
+    pub fn update_timed(&mut self, lr_shift: u32, layer_ns: &mut [u128]) {
+        self.check_integer_backend();
+        assert_eq!(
+            layer_ns.len(),
+            self.layers.len(),
+            "layer timing count mismatch"
+        );
+        for (index, layer) in self.layers.iter_mut().enumerate() {
+            let started = Instant::now();
+            layer.update(lr_shift);
+            layer_ns[index] += started.elapsed().as_nanos();
+        }
+    }
+
+    pub(crate) fn set_profile_enabled(&mut self, enabled: bool) {
+        for layer in &mut self.layers {
+            layer.set_profile_enabled(enabled);
+        }
+    }
+
+    pub(crate) fn take_nested_profile_ns(&mut self, prefix: &str) -> Vec<(String, u128)> {
+        let mut timings = Vec::new();
+        for (index, layer) in self.layers.iter_mut().enumerate() {
+            let layer_prefix = format!("{prefix}/{}[{index}]", layer.name());
+            timings.extend(
+                layer
+                    .take_profile_ns()
+                    .into_iter()
+                    .map(|(name, ns)| (format!("{layer_prefix}/{name}"), ns)),
+            );
+        }
+        timings
     }
 
     pub fn zero_grad(&mut self) {
@@ -474,6 +568,16 @@ impl Module for Flatten {
     }
     fn name(&self) -> &'static str {
         "Flatten"
+    }
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        if state.is_empty() {
+            Ok(())
+        } else {
+            Err("Flatten checkpoint must be empty".into())
+        }
     }
     fn forward(&mut self, x: &TensorView) -> Tensor {
         x.to_tensor()

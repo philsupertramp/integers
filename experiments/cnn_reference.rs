@@ -1,4 +1,4 @@
-//! Independent scalar FP32 counterpart of the fixed MNIST CNN.
+//! Independent scalar FP32 counterparts of the integer CNN experiments.
 //! No dyadic forward/backward/update helpers are called. Only initialization
 //! copies decoded integer parameters, before either backend begins training.
 use integers::dyadic::Dyadic;
@@ -27,6 +27,7 @@ struct Parameters {
     grad_bias: Vec<f32>,
     velocity_weights: Vec<f32>,
     velocity_bias: Vec<f32>,
+    max_grad: f32,
 }
 impl Parameters {
     fn new(weights: &[Dyadic], bias: &[Dyadic]) -> Self {
@@ -37,6 +38,7 @@ impl Parameters {
             grad_bias: vec![0.0; bias.len()],
             velocity_weights: vec![0.0; weights.len()],
             velocity_bias: vec![0.0; bias.len()],
+            max_grad: GRAD_CLIP as f32 * 2f32.powi(-(SHIFT as i32)),
             weights,
             bias,
         }
@@ -135,7 +137,7 @@ impl Convolution {
             "FP32 conv gradient shape"
         );
         let mut dx = vec![0.0; input.len()];
-        let max_grad = GRAD_CLIP as f32 * 2f32.powi(-(SHIFT as i32));
+        let max_grad = self.params.max_grad;
         for oc in 0..self.cout {
             for oh in 0..self.out_h() {
                 for ow in 0..self.out_w() {
@@ -184,7 +186,7 @@ impl Dense {
     fn backward(&mut self, input: &[f32], grad: &[f32]) -> Vec<f32> {
         assert_eq!(grad.len(), self.output, "FP32 dense gradient shape");
         let mut dx = vec![0.0; self.input];
-        let max_grad = GRAD_CLIP as f32 * 2f32.powi(-(SHIFT as i32));
+        let max_grad = self.params.max_grad;
         for (j, &grad_j) in grad.iter().enumerate().take(self.output) {
             let g = grad_j.clamp(-max_grad, max_grad);
             self.params.grad_bias[j] += g;
@@ -291,6 +293,13 @@ impl Treatment {
 }
 
 type Rows = Vec<Vec<f32>>;
+
+fn decode_batch(batch: &Tensor) -> Rows {
+    batch
+        .iter()
+        .map(|row| row.data.iter().copied().map(decode).collect())
+        .collect()
+}
 
 pub fn predict_class(scores: &[f32]) -> usize {
     // Match integer argmax: the last maximum wins a tie.
@@ -405,28 +414,331 @@ fn add_skip(rows: &mut Rows, skip: Rows) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Pad2D {
+    channels: usize,
+    side: usize,
+}
+
+impl Pad2D {
+    fn embed<T: Copy>(self, input: &[T], zero: T) -> Vec<T> {
+        let padded = self.side + 2;
+        assert_eq!(input.len(), self.channels * self.side * self.side);
+        let mut output = vec![zero; self.channels * padded * padded];
+        for (src, dst) in input
+            .chunks_exact(self.side * self.side)
+            .zip(output.chunks_exact_mut(padded * padded))
+        {
+            for (row, inner) in src
+                .chunks_exact(self.side)
+                .zip(dst.chunks_exact_mut(padded).skip(1))
+            {
+                inner[1..padded - 1].copy_from_slice(row);
+            }
+        }
+        output
+    }
+
+    fn crop<T: Copy>(self, grad: &[T]) -> Vec<T> {
+        let padded = self.side + 2;
+        assert_eq!(grad.len(), self.channels * padded * padded);
+        let mut output = Vec::with_capacity(self.channels * self.side * self.side);
+        for channel in grad.chunks_exact(padded * padded) {
+            for row in channel.chunks_exact(padded).skip(1).take(self.side) {
+                output.extend_from_slice(&row[1..padded - 1]);
+            }
+        }
+        output
+    }
+}
+
+impl Module for Pad2D {
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        if state.is_empty() {
+            Ok(())
+        } else {
+            Err("padding checkpoint must be empty".into())
+        }
+    }
+    fn training_arithmetic(&self) -> TrainingArithmetic {
+        TrainingArithmetic::IntegerOnly
+    }
+
+    fn name(&self) -> &'static str {
+        "ZeroPad2D"
+    }
+
+    fn forward(&mut self, input: &TensorView) -> Tensor {
+        assert_eq!(input.shape, [self.channels, self.side, self.side]);
+        let padded = self.side + 2;
+        Tensor::from_vec(
+            self.embed(input.data, Dyadic::new(0, 0)),
+            vec![self.channels, padded, padded],
+        )
+    }
+
+    fn backward(&mut self, grad: &TensorView) -> Tensor {
+        assert_eq!(grad.shape, [self.channels, self.side + 2, self.side + 2]);
+        Tensor::from_vec(
+            self.crop(grad.data),
+            vec![self.channels, self.side, self.side],
+        )
+    }
+
+    fn update(&mut self, _: u32) {}
+    fn zero_grad(&mut self) {}
+}
+
+// Sampling before BatchNorm implements stride two on the preceding convolution.
+struct Stride2(usize);
+impl Module for Stride2 {
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        if state.is_empty() {
+            Ok(())
+        } else {
+            Err("stride checkpoint must be empty".into())
+        }
+    }
+    fn training_arithmetic(&self) -> TrainingArithmetic {
+        TrainingArithmetic::IntegerOnly
+    }
+    fn name(&self) -> &'static str {
+        "Stride2"
+    }
+    fn forward(&mut self, x: &TensorView) -> Tensor {
+        let s = self.0;
+        assert_eq!(x.shape, [x.shape[0], s, s]);
+        let data = x
+            .data
+            .chunks_exact(s)
+            .step_by(2)
+            .flat_map(|row| row.iter().step_by(2).copied())
+            .collect();
+        Tensor::from_vec(data, vec![x.shape[0], s / 2, s / 2])
+    }
+    fn backward(&mut self, g: &TensorView) -> Tensor {
+        let s = self.0;
+        assert_eq!(g.shape, [g.shape[0], s / 2, s / 2]);
+        let mut dx = vec![Dyadic::new(0, 0); g.data.len() * 4];
+        for (dst, src) in dx.chunks_exact_mut(2 * s).zip(g.data.chunks_exact(s / 2)) {
+            for (slot, &v) in dst.iter_mut().step_by(2).zip(src) {
+                *slot = v;
+            }
+        }
+        Tensor::from_vec(dx, vec![g.shape[0], s, s])
+    }
+    fn update(&mut self, _: u32) {}
+    fn zero_grad(&mut self) {}
+}
+
+struct GlobalMean8;
+impl GlobalMean8 {
+    // Sum at Q30, then divide by 64 by interpreting the sum at Q36.
+    // Round once, nearest with ties away from zero, at the finest fitting scale.
+    fn divide64(values: &[Dyadic]) -> Dyadic {
+        let sum: i128 = values.iter().map(|d| i128::from(d.v) << (30 - d.s)).sum();
+        let mut shift = 6;
+        loop {
+            let v = sum.signum() * ((sum.abs() + (1i128 << (shift - 1))) >> shift);
+            if let Ok(v) = i32::try_from(v) {
+                return Dyadic::new(v, 36 - shift);
+            }
+            shift += 1;
+        }
+    }
+}
+impl Module for GlobalMean8 {
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        if state.is_empty() {
+            Ok(())
+        } else {
+            Err("global-mean checkpoint must be empty".into())
+        }
+    }
+    fn training_arithmetic(&self) -> TrainingArithmetic {
+        TrainingArithmetic::IntegerOnly
+    }
+    fn name(&self) -> &'static str {
+        "GlobalMean8"
+    }
+    fn forward(&mut self, x: &TensorView) -> Tensor {
+        assert_eq!(x.shape, [x.shape[0], 8, 8]);
+        Tensor::from_vec(
+            x.data
+                .as_chunks::<64>()
+                .0
+                .iter()
+                .map(|c| Self::divide64(c))
+                .collect(),
+            vec![x.shape[0]],
+        )
+    }
+    fn backward(&mut self, g: &TensorView) -> Tensor {
+        assert_eq!(g.shape.len(), 1);
+        Tensor::from_vec(
+            g.data
+                .iter()
+                .flat_map(|v| [Self::divide64(std::slice::from_ref(v)); 64])
+                .collect(),
+            vec![g.shape[0], 8, 8],
+        )
+    }
+    fn update(&mut self, _: u32) {}
+    fn zero_grad(&mut self) {}
+}
+
 enum Op {
+    Projection(Box<CnnFp32>),
+    Stride2(usize),
+    GlobalMean8,
     BeginSkip,
     EndSkip,
     Norm(BatchNorm),
     Conv(Convolution),
     Relu,
     Pool(Pool),
+    Pad(Pad2D),
     Flatten,
     Linear(Dense),
 }
 pub struct CnnFp32 {
     ops: Vec<Op>,
     inputs: Vec<Rows>,
+    input_features: usize,
+    classes: usize,
 }
 impl CnnFp32 {
+    pub fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        let mut writer = integers::checkpoint::Writer::default();
+        writer.u64(self.ops.len() as u64);
+        for op in &self.ops {
+            match op {
+                Op::Projection(model) => {
+                    writer.u32(0);
+                    writer.bytes(&model.save_training_state()?);
+                }
+                Op::Norm(norm) => {
+                    writer.u32(1);
+                    writer.u64(norm.channels.len() as u64);
+                    for c in &norm.channels {
+                        for value in [c.mean, c.var, c.gamma, c.beta] {
+                            writer.f32(value);
+                        }
+                    }
+                }
+                Op::Conv(conv) => {
+                    writer.u32(2);
+                    save_parameters(&conv.params, &mut writer);
+                }
+                Op::Linear(linear) => {
+                    writer.u32(3);
+                    save_parameters(&linear.params, &mut writer);
+                }
+                Op::BeginSkip => writer.u32(4),
+                Op::EndSkip => writer.u32(5),
+                Op::Relu => writer.u32(6),
+                Op::Pool(_) => writer.u32(7),
+                Op::Pad(_) => writer.u32(8),
+                Op::Stride2(_) => writer.u32(9),
+                Op::GlobalMean8 => writer.u32(10),
+                Op::Flatten => writer.u32(11),
+            }
+        }
+        Ok(writer.0)
+    }
+
+    pub fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        let mut reader = integers::checkpoint::Reader::new(state);
+        reader.expect_len(self.ops.len())?;
+        for op in &mut self.ops {
+            let tag = reader.u32()?;
+            match (op, tag) {
+                (Op::Projection(model), 0) => model.load_training_state(reader.blob()?)?,
+                (Op::Norm(norm), 1) => {
+                    reader.expect_len(norm.channels.len())?;
+                    for c in &mut norm.channels {
+                        c.mean = reader.f32()?;
+                        c.var = reader.f32()?;
+                        c.gamma = reader.f32()?;
+                        c.beta = reader.f32()?;
+                    }
+                }
+                (Op::Conv(conv), 2) => load_parameters(&mut conv.params, &mut reader)?,
+                (Op::Linear(linear), 3) => load_parameters(&mut linear.params, &mut reader)?,
+                (Op::BeginSkip, 4)
+                | (Op::EndSkip, 5)
+                | (Op::Relu, 6)
+                | (Op::Pool(_), 7)
+                | (Op::Pad(_), 8)
+                | (Op::Stride2(_), 9)
+                | (Op::GlobalMean8, 10)
+                | (Op::Flatten, 11) => {}
+                _ => {
+                    return Err(format!(
+                        "FP32 checkpoint architecture mismatch at op tag {tag}"
+                    ));
+                }
+            }
+        }
+        reader.finish()
+    }
+
+    pub fn cifar_predictions(&mut self, input: &Tensor, mirrored: Option<&Tensor>) -> Vec<usize> {
+        let mut logits = self.forward_rows(decode_batch(input), false);
+        if let Some(mirrored) = mirrored {
+            let reflected = self.forward_rows(decode_batch(mirrored), false);
+            add_skip(&mut logits, reflected);
+        }
+        logits.iter().map(|row| predict_class(row)).collect()
+    }
+
+    pub fn train_cifar_batch(
+        &mut self,
+        input: &Tensor,
+        labels: &[usize],
+        lr_shift: u32,
+    ) -> (usize, f64) {
+        assert_eq!(input.shape[0], labels.len());
+        self.zero_grad();
+        let logits = self.forward_rows(decode_batch(input), true);
+        let mut correct = 0;
+        let mut loss = 0.0;
+        let targets = logits
+            .iter()
+            .zip(labels)
+            .map(|(scores, &label)| {
+                let pred = predict_class(scores);
+                correct += usize::from(pred == label);
+                let max = scores[pred];
+                let normalizer: f32 = scores.iter().map(|x| (x - max).exp()).sum();
+                loss += f64::from(max - scores[label] + normalizer.ln());
+                let mut target = vec![0.0; self.classes];
+                target[label] = 1.0;
+                target
+            })
+            .collect::<Vec<_>>();
+        assert!(loss.is_finite(), "FP32 cross-entropy became nonfinite");
+        self.backward_rows(&logits, &targets, true);
+        self.update(lr_shift, labels.len());
+        (correct, loss)
+    }
+
     pub fn forward(&mut self, input: &[f32]) -> Vec<f32> {
-        assert_eq!(input.len(), 784, "MNIST CNN expects a 28x28 input");
         self.forward_rows(vec![input.to_vec()], false)
             .pop()
             .unwrap()
     }
     fn forward_rows(&mut self, mut current: Rows, training: bool) -> Rows {
+        assert!(current.iter().all(|row| row.len() == self.input_features));
         self.inputs.clear();
         let mut skip = None;
         for op in &mut self.ops {
@@ -434,6 +746,25 @@ impl CnnFp32 {
                 self.inputs.push(current.clone())
             }
             match op {
+                Op::Projection(p) => skip = Some(p.forward_rows(current.clone(), training)),
+                Op::Stride2(s) => {
+                    let s = *s;
+                    for row in &mut current {
+                        *row = (0..row.len() / 4)
+                            .map(|i| row[i / (s / 2) * 2 * s + i % (s / 2) * 2])
+                            .collect();
+                    }
+                }
+                Op::GlobalMean8 => {
+                    for row in &mut current {
+                        *row = row
+                            .as_chunks::<64>()
+                            .0
+                            .iter()
+                            .map(|c| c.iter().sum::<f32>() / 64.)
+                            .collect();
+                    }
+                }
                 Op::BeginSkip => skip = Some(current.clone()),
                 Op::EndSkip => add_skip(&mut current, skip.take().unwrap()),
                 Op::Norm(n) => n.forward(&mut current, training),
@@ -452,6 +783,11 @@ impl CnnFp32 {
                         *x = layer.forward(x)
                     }
                 }
+                Op::Pad(layer) => {
+                    for x in &mut current {
+                        *x = layer.embed(x, 0.0);
+                    }
+                }
                 Op::Flatten => {}
                 Op::Linear(layer) => {
                     for x in &mut current {
@@ -460,11 +796,11 @@ impl CnnFp32 {
                 }
             }
         }
-        assert!(current.iter().all(|row| row.len() == 10));
+        assert!(current.iter().all(|row| row.len() == self.classes));
         current
     }
     pub fn accumulate(&mut self, input: &[f32], target: &[f32]) -> usize {
-        assert_eq!(target.len(), 10, "MNIST one-hot target");
+        assert_eq!(target.len(), self.classes, "one-hot target shape");
         self.accumulate_batch(vec![input.to_vec()], &[target.to_vec()], false)[0]
     }
     pub fn accumulate_batch(&mut self, x: Rows, targets: &[Vec<f32>], ce: bool) -> Vec<usize> {
@@ -499,9 +835,13 @@ impl CnnFp32 {
                 }
             }
         }
+        (predictions, self.propagate(grad))
+    }
+    fn propagate(&mut self, mut grad: Rows) -> Rows {
         let mut skip = None;
         for (op, inputs) in self.ops.iter_mut().zip(&self.inputs).rev() {
             match op {
+                Op::Projection(p) => add_skip(&mut grad, p.propagate(skip.take().unwrap())),
                 Op::EndSkip => skip = Some(grad.clone()),
                 Op::BeginSkip => add_skip(&mut grad, skip.take().unwrap()),
                 Op::Norm(n) => n.backward(&mut grad),
@@ -509,6 +849,15 @@ impl CnnFp32 {
                 _ => {
                     for (x, g) in inputs.iter().zip(&mut grad) {
                         match op {
+                            Op::Stride2(s) => {
+                                let s = *s;
+                                let mut dx = vec![0.; x.len()];
+                                for (i, &v) in g.iter().enumerate() {
+                                    dx[i / (s / 2) * 2 * s + i % (s / 2) * 2] = v;
+                                }
+                                *g = dx;
+                            }
+                            Op::GlobalMean8 => *g = g.iter().flat_map(|v| [v / 64.; 64]).collect(),
                             Op::Conv(layer) => *g = layer.backward(x, g),
                             Op::Linear(layer) => *g = layer.backward(x, g),
                             Op::Relu => {
@@ -525,19 +874,21 @@ impl CnnFp32 {
                                 }
                                 *g = layer.backward(g);
                             }
+                            Op::Pad(layer) => *g = layer.crop(g),
                             _ => unreachable!(),
                         }
                     }
                 }
             }
         }
-        assert!(grad.iter().all(|row| row.len() == 784));
-        (predictions, grad)
+        assert!(grad.iter().all(|row| row.len() == self.input_features));
+        grad
     }
     pub fn zero_grad(&mut self) {
         for op in &mut self.ops {
             match op {
                 Op::Conv(c) => c.params.zero_grad(),
+                Op::Projection(p) => p.zero_grad(),
                 Op::Linear(c) => c.params.zero_grad(),
                 Op::Norm(n) => {
                     for c in &mut n.channels {
@@ -553,6 +904,7 @@ impl CnnFp32 {
         for op in &mut self.ops {
             match op {
                 Op::Conv(c) => c.params.update(lr_shift, samples),
+                Op::Projection(p) => p.update(lr_shift, samples),
                 Op::Linear(c) => c.params.update(lr_shift, samples),
                 Op::Norm(n) => n.update(lr_shift, samples),
                 _ => {}
@@ -564,6 +916,7 @@ impl CnnFp32 {
             .iter()
             .map(|op| match op {
                 Op::Conv(c) => c.params.nonfinite(),
+                Op::Projection(p) => p.nonfinite_parameters(),
                 Op::Linear(c) => c.params.nonfinite(),
                 Op::Norm(n) => n
                     .channels
@@ -575,6 +928,32 @@ impl CnnFp32 {
             })
             .sum()
     }
+}
+
+fn save_parameters(params: &Parameters, writer: &mut integers::checkpoint::Writer) {
+    for values in [
+        &params.weights,
+        &params.bias,
+        &params.velocity_weights,
+        &params.velocity_bias,
+    ] {
+        writer.f32s(values);
+    }
+}
+
+fn load_parameters(
+    params: &mut Parameters,
+    reader: &mut integers::checkpoint::Reader<'_>,
+) -> Result<(), String> {
+    for values in [
+        &mut params.weights,
+        &mut params.bias,
+        &mut params.velocity_weights,
+        &mut params.velocity_bias,
+    ] {
+        reader.f32s(values)?;
+    }
+    Ok(())
 }
 
 /// The *only* shared numerical data are decoded initial parameters. Each model
@@ -623,6 +1002,8 @@ pub fn build_models(seed: u64) -> (Sequential, CnnFp32) {
         CnnFp32 {
             ops,
             inputs: Vec::new(),
+            input_features: 784,
+            classes: 10,
         },
     )
 }
@@ -666,6 +1047,57 @@ impl Module for Adaptive {
     }
     fn name(&self) -> &'static str {
         "DepthAdaptive"
+    }
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        let mut writer = integers::checkpoint::Writer::default();
+        writer.u64(self.input.len() as u64);
+        for &dimension in &self.input {
+            writer.u64(dimension as u64);
+        }
+        writer.u64(self.output.len() as u64);
+        for &dimension in &self.output {
+            writer.u64(dimension as u64);
+        }
+        writer.bytes(&self.layer.save_training_state()?);
+        match &self.norm {
+            Some(norm) => {
+                writer.u32(1);
+                writer.bytes(&norm.save_training_state()?);
+            }
+            None => writer.u32(0),
+        }
+        Ok(writer.0)
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        let mut reader = integers::checkpoint::Reader::new(state);
+        let input_len = usize::try_from(reader.u64()?).map_err(|error| error.to_string())?;
+        if input_len != self.input.len() {
+            return Err("adaptive checkpoint input rank mismatch".into());
+        }
+        for &dimension in &self.input {
+            if usize::try_from(reader.u64()?).map_err(|error| error.to_string())? != dimension {
+                return Err("adaptive checkpoint input shape mismatch".into());
+            }
+        }
+        let output_len = usize::try_from(reader.u64()?).map_err(|error| error.to_string())?;
+        if output_len != self.output.len() {
+            return Err("adaptive checkpoint output rank mismatch".into());
+        }
+        for &dimension in &self.output {
+            if usize::try_from(reader.u64()?).map_err(|error| error.to_string())? != dimension {
+                return Err("adaptive checkpoint output shape mismatch".into());
+            }
+        }
+        self.layer
+            .load_training_state(reader.blob().map_err(|error| error.to_string())?)?;
+        match (self.norm.as_mut(), reader.u32()?) {
+            (Some(norm), 1) => {
+                norm.load_training_state(reader.blob().map_err(|error| error.to_string())?)?;
+            }
+            (None, 0) => {}
+            _ => return Err("adaptive checkpoint normalization mismatch".into()),
+        }
+        reader.finish().map_err(|error| error.to_string())
     }
     fn forward(&mut self, x: &TensorView) -> Tensor {
         let mut t = x.to_tensor();
@@ -878,6 +1310,257 @@ pub fn build_depth_variant(
         CnnFp32 {
             ops,
             inputs: Vec::new(),
+            input_features: 784,
+            classes: 10,
+        },
+    )
+}
+
+// The original MaxPool2D API returns flattened rows. Restore the known
+// spatial layout on both paths without changing its public shape contract.
+struct SpatialPool(MaxPool2D);
+
+impl SpatialPool {
+    fn restore(&self, mut output: Tensor, batch: Option<usize>, side: usize) -> Tensor {
+        output.shape.clear();
+        output.shape.extend(batch);
+        output.shape.extend([self.0.channels, side, side]);
+        output
+    }
+}
+
+impl Module for SpatialPool {
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        if state.is_empty() {
+            Ok(())
+        } else {
+            Err("spatial-pool checkpoint must be empty".into())
+        }
+    }
+    fn training_arithmetic(&self) -> TrainingArithmetic {
+        TrainingArithmetic::IntegerOnly
+    }
+
+    fn name(&self) -> &'static str {
+        "SpatialMaxPool2D"
+    }
+
+    fn forward(&mut self, input: &TensorView) -> Tensor {
+        let result = self.0.forward(input);
+        self.restore(result, None, self.0.in_h / 2)
+    }
+
+    fn forward_batch(&mut self, input: &Tensor) -> Tensor {
+        let result = self.0.forward_batch(input);
+        self.restore(result, Some(input.shape[0]), self.0.in_h / 2)
+    }
+
+    fn backward(&mut self, grad: &TensorView) -> Tensor {
+        let result = self.0.backward(grad);
+        self.restore(result, None, self.0.in_h)
+    }
+
+    fn backward_batch(&mut self, grad: &Tensor) -> Tensor {
+        let result = self.0.backward_batch(grad);
+        self.restore(result, Some(grad.shape[0]), self.0.in_h)
+    }
+
+    fn update(&mut self, _: u32) {}
+    fn zero_grad(&mut self) {}
+}
+
+fn cifar_conv(
+    net: &mut Sequential,
+    ops: &mut Vec<Op>,
+    cin: usize,
+    cout: usize,
+    side: usize,
+    kernel: usize,
+    padded: bool,
+) -> usize {
+    let output = spatial_affine(net, ops, cin, cout, side, kernel, padded);
+    add_batch_norm(net, ops, cout);
+    output
+}
+
+fn add_batch_norm(net: &mut Sequential, ops: &mut Vec<Op>, cout: usize) {
+    ops.push(Op::Norm(BatchNorm::new(cout)));
+    net.add(Norm::batch(cout));
+}
+
+fn spatial_affine(
+    net: &mut Sequential,
+    ops: &mut Vec<Op>,
+    cin: usize,
+    cout: usize,
+    side: usize,
+    kernel: usize,
+    padded: bool,
+) -> usize {
+    if padded {
+        let pad = Pad2D {
+            channels: cin,
+            side,
+        };
+        net.add(pad);
+        ops.push(Op::Pad(pad));
+    }
+    let input_side = side + if padded { 2 } else { 0 };
+    let mut conv = Conv2D::new(
+        cin, cout, kernel, kernel, input_side, input_side, 12, 12, 32,
+    );
+    scale_relu_initial_weights(&mut conv.kernels.data);
+    let mut reference = Convolution::from_integer(&conv);
+    reference.params.max_grad = f32::INFINITY;
+    ops.push(Op::Conv(reference));
+    conv.kernels.shape = vec![cout, cin, kernel, kernel];
+    net.add(Affine::conv2d(conv.kernels, conv.biases, Precision::Adaptive(32)).with_momentum(1, 1));
+    input_side - kernel + 1
+}
+
+fn add_relu(net: &mut Sequential, ops: &mut Vec<Op>) {
+    net.add(ReLU::new());
+    ops.push(Op::Relu);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CifarArchitecture {
+    ResNet20,
+    Residual,
+    DeepResidual,
+    Bottleneck,
+    Plain,
+}
+
+fn resnet20(width: usize) -> (Sequential, CnnFp32) {
+    let mut net = Sequential::new();
+    let mut ops = Vec::new();
+    cifar_conv(&mut net, &mut ops, 3, width, 32, 3, true);
+    add_relu(&mut net, &mut ops);
+    let mut cin = width;
+    let mut side = 32;
+    for stage in 0..3 {
+        let cout = width << stage;
+        for _ in 0..3 {
+            let mut body = Sequential::new();
+            let projection = if cin != cout {
+                let mut shortcut = Sequential::new();
+                // Sampling commutes with the shortcut's pointwise convolution.
+                shortcut.add(Stride2(side));
+                let mut shortcut_ops = vec![Op::Stride2(side)];
+                cifar_conv(
+                    &mut shortcut,
+                    &mut shortcut_ops,
+                    cin,
+                    cout,
+                    side / 2,
+                    1,
+                    false,
+                );
+                ops.push(Op::Projection(Box::new(CnnFp32 {
+                    ops: shortcut_ops,
+                    inputs: vec![],
+                    input_features: cin * side * side,
+                    classes: cout * (side / 2) * (side / 2),
+                })));
+                spatial_affine(&mut body, &mut ops, cin, cout, side, 3, true);
+                body.add(Stride2(side));
+                ops.push(Op::Stride2(side));
+                side /= 2;
+                add_batch_norm(&mut body, &mut ops, cout);
+                Some(shortcut)
+            } else {
+                ops.push(Op::BeginSkip);
+                cifar_conv(&mut body, &mut ops, cin, cout, side, 3, true);
+                None
+            };
+            add_relu(&mut body, &mut ops);
+            cifar_conv(&mut body, &mut ops, cout, cout, side, 3, true);
+            net.add(match projection {
+                Some(p) => Residual::with_projection(body, p),
+                None => Residual::new(body),
+            });
+            ops.push(Op::EndSkip);
+            add_relu(&mut net, &mut ops);
+            cin = cout;
+        }
+    }
+    net.add(GlobalMean8);
+    ops.push(Op::GlobalMean8);
+    cifar_head(net, ops, cin)
+}
+
+/// CIFAR models with independently implemented FP32 and adaptive integer math.
+/// The plain control has the same layers and parameters but no shortcut sums.
+pub fn build_cifar_spatial(width: usize, architecture: CifarArchitecture) -> (Sequential, CnnFp32) {
+    if architecture == CifarArchitecture::ResNet20 {
+        return resnet20(width);
+    }
+    let mut net = Sequential::new();
+    let mut ops = Vec::new();
+    let mut side = 32;
+    let mut cin = 3;
+    let blocks = if architecture == CifarArchitecture::DeepResidual {
+        2
+    } else {
+        1
+    };
+    let residual = architecture != CifarArchitecture::Plain;
+    for stage in 0..3 {
+        let cout = width << stage;
+        let kernel = if stage == 0 { 3 } else { 1 };
+        side = cifar_conv(&mut net, &mut ops, cin, cout, side, kernel, false);
+        add_relu(&mut net, &mut ops);
+        net.add(SpatialPool(MaxPool2D::new(cout, side, side, 2, 2)));
+        ops.push(Op::Pool(Pool::new(cout, side, side, 2, 2)));
+        side /= 2;
+        for _ in 0..blocks {
+            let mut branch = Sequential::new();
+            let body = if residual {
+                ops.push(Op::BeginSkip);
+                &mut branch
+            } else {
+                &mut net
+            };
+            if architecture == CifarArchitecture::Bottleneck {
+                let inner = (cout / 2).max(1);
+                cifar_conv(body, &mut ops, cout, inner, side, 1, false);
+                add_relu(body, &mut ops);
+                cifar_conv(body, &mut ops, inner, inner, side, 3, true);
+                add_relu(body, &mut ops);
+                cifar_conv(body, &mut ops, inner, cout, side, 1, false);
+            } else {
+                cifar_conv(body, &mut ops, cout, cout, side, 3, true);
+                add_relu(body, &mut ops);
+                cifar_conv(body, &mut ops, cout, cout, side, 3, true);
+            }
+            if residual {
+                net.add(Residual::new(branch));
+                ops.push(Op::EndSkip);
+            }
+            add_relu(&mut net, &mut ops);
+        }
+        cin = cout;
+    }
+    cifar_head(net, ops, cin * side * side)
+}
+
+fn cifar_head(mut net: Sequential, mut ops: Vec<Op>, features: usize) -> (Sequential, CnnFp32) {
+    let head = Linear::new(features, 100, 12, 12, 32);
+    let mut reference = Dense::from_integer(&head);
+    reference.params.max_grad = f32::INFINITY;
+    ops.push(Op::Linear(reference));
+    net.add(Affine::linear(head.weights, head.biases, Precision::Adaptive(32)).with_momentum(1, 1));
+    (
+        net,
+        CnnFp32 {
+            ops,
+            inputs: Vec::new(),
+            input_features: 3 * 32 * 32,
+            classes: 100,
         },
     )
 }
@@ -885,6 +1568,142 @@ pub fn build_depth_variant(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resnet_sampling_transpose_and_channel_means() {
+        let x = Tensor::from_vec(
+            (0..16).map(|v| Dyadic::new(v - 8, 0)).collect(),
+            vec![1, 4, 4],
+        );
+        let mut stride = Stride2(4);
+        let y = stride.forward(&x.view());
+        assert_eq!(y.data, [-8, -6, 0, 2].map(|v| Dyadic::new(v, 0)));
+        let dx = stride.backward(&y.view());
+        assert_eq!(
+            dx.data.iter().map(|d| d.v).collect::<Vec<_>>(),
+            [-8, 0, -6, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0]
+        );
+        let mut avg = GlobalMean8;
+        let mut data = vec![Dyadic::new(0, 0); 128];
+        data[0] = Dyadic::new(-3, 1);
+        data[1] = Dyadic::new(1, 2);
+        data[64] = Dyadic::new(i32::MAX, 0);
+        let y = avg.forward(&Tensor::from_vec(data, vec![2, 8, 8]).view());
+        assert_eq!(y.data[0].to_f64(), -1.25 / 64.);
+        assert_eq!(y.data[1].to_f64(), i32::MAX as f64 / 64.);
+        let dx = avg.backward(&Tensor::from_vec(vec![Dyadic::new(-1, 1)], vec![1]).view());
+        assert_eq!(dx.shape, [1, 8, 8]);
+        assert!(dx.data.iter().all(|d| d.to_f64() == -1. / 128.));
+    }
+
+    #[test]
+    fn padding_has_zero_border_and_crops_its_backward_gradient() {
+        let mut pad = Pad2D {
+            channels: 1,
+            side: 2,
+        };
+        let input = [
+            Dyadic::new(7, 3),
+            Dyadic::new(-8, 1),
+            Dyadic::new(3, 5),
+            Dyadic::new(-1, 0),
+        ];
+        let tensor = Tensor::from_vec(input.to_vec(), vec![1, 2, 2]);
+        let padded = pad.forward(&tensor.view());
+        let mut expected = [Dyadic::new(0, 0); 16];
+        for (index, value) in [5, 6, 9, 10].into_iter().zip(input) {
+            expected[index] = value;
+        }
+        assert_eq!(padded.shape, [1, 4, 4]);
+        assert_eq!(padded.data, expected);
+
+        let gradient = Tensor::from_vec(
+            (0..16).map(|i| Dyadic::new(i - 8, i as u32)).collect(),
+            vec![1, 4, 4],
+        );
+        let observed = pad.backward(&gradient.view());
+        assert_eq!(observed.shape, tensor.shape);
+        assert_eq!(observed.data, [5, 6, 9, 10].map(|i| gradient.data[i]));
+    }
+
+    #[test]
+    fn cifar_spatial_pair_passes_logits_and_training_with_partial_batch() {
+        for architecture in [
+            CifarArchitecture::Residual,
+            CifarArchitecture::Plain,
+            CifarArchitecture::DeepResidual,
+            CifarArchitecture::Bottleneck,
+            CifarArchitecture::ResNet20,
+        ] {
+            seed_rng(7477);
+            let (mut integer, mut fp32) = build_cifar_spatial(2, architecture);
+            let mut pixels = integers::rng::XorShift64::new(0x9977_3355);
+            let input = Tensor::from_vec(
+                (0..2 * 3 * 32 * 32)
+                    .map(|_| Dyadic::new(pixels.gen_range(256) as i32 - 128, 7))
+                    .collect(),
+                vec![2, 3, 32, 32],
+            );
+            integer.set_training(false);
+            let logits = integer.forward_batch(&input);
+            let reference = fp32.forward_rows(decode_batch(&input), false);
+            assert_eq!(logits.shape, [2, 100]);
+            for (row, expected) in logits.iter().zip(reference) {
+                for (value, wanted) in row.data.iter().zip(expected) {
+                    assert!((decode(*value) - wanted).abs() < 0.002);
+                }
+            }
+
+            integer.set_training(true);
+            integer.zero_grad();
+            let scores = integer.forward_batch(&input);
+            let (loss, gradient) = integers::nn::research::cross_entropy(&scores, &[37, 94]);
+            integer.backward_batch(&gradient);
+            integer.update(4);
+            let (_, reference_loss) = fp32.train_cifar_batch(&input, &[37, 94], 4);
+            let integer_loss = loss.data.iter().map(|d| d.to_f64()).sum::<f64>();
+            assert!((integer_loss - reference_loss).abs() < 0.002);
+            assert_eq!(fp32.nonfinite_parameters(), 0);
+
+            integer.set_training(false);
+            let after = integer.forward_batch(&input);
+            assert_ne!(after.data, logits.data);
+            let reference = fp32.forward_rows(decode_batch(&input), false);
+            let max_error = after
+                .data
+                .iter()
+                .copied()
+                .map(decode)
+                .zip(reference.into_iter().flatten())
+                .map(|(value, wanted)| (value - wanted).abs())
+                .fold(0.0, f32::max);
+            // Fixture tolerance after stochastic Q12 updates and normalization;
+            // the unchanged-parameter forward check above is tighter.
+            assert!(max_error < 0.04, "{architecture:?}: {max_error}");
+
+            let integer_state = integer.save_training_state().unwrap();
+            let fp32_state = fp32.save_training_state().unwrap();
+            seed_rng(7477);
+            let (mut restored_integer, mut restored_fp32) = build_cifar_spatial(2, architecture);
+            restored_integer
+                .load_training_state(&integer_state)
+                .unwrap();
+            restored_fp32.load_training_state(&fp32_state).unwrap();
+            restored_integer.set_training(false);
+            integer.set_training(false);
+            seed_rng(991);
+            let restored_logits = restored_integer.forward_batch(&input);
+            seed_rng(991);
+            let original_logits = integer.forward_batch(&input);
+            assert_eq!(
+                restored_logits.data, original_logits.data,
+                "{architecture:?}"
+            );
+            let restored_reference = restored_fp32.forward_rows(decode_batch(&input), false);
+            let expected = fp32.forward_rows(decode_batch(&input), false);
+            assert_eq!(restored_reference, expected, "{architecture:?}");
+        }
+    }
     #[test]
     fn fp32_and_integer_predictions_agree_on_ties() {
         for (scores, expected) in [([0, 0, 0, 0], 3), ([2, 1, 2, 0], 2)] {

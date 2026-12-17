@@ -1,4 +1,5 @@
 use super::*;
+mod conv_kernel;
 
 // Q60 accumulated gradients, one independently scaled velocity block per output.
 pub(super) struct Params {
@@ -105,6 +106,58 @@ impl Affine {
     pub fn velocity(&self) -> &[Block] {
         &self.w.velocity
     }
+    pub(super) fn save_params(params: &Params, writer: &mut crate::checkpoint::Writer) {
+        writer.u64(params.value.shape.len() as u64);
+        for &dim in &params.value.shape {
+            writer.u64(dim as u64);
+        }
+        writer.u32(params.value.shift);
+        writer.i32s(&params.value.values);
+        writer.u64(params.velocity.len() as u64);
+        for block in &params.velocity {
+            writer.u32(block.shift);
+            writer.i32s(&block.values);
+        }
+    }
+    pub(super) fn load_params(
+        params: &mut Params,
+        reader: &mut crate::checkpoint::Reader<'_>,
+    ) -> Result<(), String> {
+        reader.expect_len(params.value.shape.len())?;
+        for &dim in &params.value.shape {
+            if reader.u64()? != dim as u64 {
+                return Err("affine checkpoint shape mismatch".into());
+            }
+        }
+        let shift = reader.u32()?;
+        if shift > 30 {
+            return Err("affine checkpoint scale out of range".into());
+        }
+        reader.i32s(&mut params.value.values)?;
+        params.value.shift = shift;
+        let velocity_count =
+            usize::try_from(reader.u64()?).map_err(|_| "affine velocity count overflow")?;
+        if velocity_count != 0 && velocity_count != params.value.shape[0] {
+            return Err("affine checkpoint velocity count mismatch".into());
+        }
+        let width = params.grad.len() / params.value.shape[0];
+        let mut velocity = Vec::with_capacity(velocity_count);
+        for _ in 0..velocity_count {
+            let shift = reader.u32()?;
+            if shift > 30 {
+                return Err("affine velocity scale out of range".into());
+            }
+            let mut values = vec![0; width];
+            reader.i32s(&mut values)?;
+            velocity.push(Block {
+                values,
+                shape: vec![width],
+                shift,
+            });
+        }
+        params.velocity = velocity;
+        Ok(())
+    }
     fn product(&self, a: i128, b: i128) -> i128 {
         let x = a * b;
         match self.early {
@@ -176,19 +229,42 @@ impl Map {
 }
 impl Module for Affine {
     common!();
+    fn save_training_state(&self) -> Result<Vec<u8>, String> {
+        let mut writer = crate::checkpoint::Writer::default();
+        Self::save_params(&self.w, &mut writer);
+        Self::save_params(&self.b, &mut writer);
+        Ok(writer.0)
+    }
+    fn load_training_state(&mut self, state: &[u8]) -> Result<(), String> {
+        let mut reader = crate::checkpoint::Reader::new(state);
+        Self::load_params(&mut self.w, &mut reader)?;
+        Self::load_params(&mut self.b, &mut reader)?;
+        reader.finish()
+    }
     fn forward_batch(&mut self, input: &Tensor) -> Tensor {
         check(input);
         let map = Map::new(&input.shape, &self.w.value.shape);
-        let x = lift(input);
-        let w = self.w.value.lift();
-        let b = self.b.value.lift();
-        let area: usize = map.shape[2..].iter().product();
-        let mut y: Vec<_> = (0..map.n * map.o * area)
-            .map(|i| b[i / area % map.o] << 30)
-            .collect();
-        map.each(|i, k, j| y[j] = y[j].saturating_add(self.product(x[i], w[k])));
+        let shared = Block::exact(input);
+        let fast = if self.early.is_none() && self.w.value.shape.len() == 4 {
+            shared
+                .as_ref()
+                .and_then(|x| conv_kernel::forward(&map, x, &self.w.value, &self.b.value))
+        } else {
+            None
+        };
+        let y = fast.unwrap_or_else(|| {
+            let x = lift(input);
+            let w = self.w.value.lift();
+            let b = self.b.value.lift();
+            let area: usize = map.shape[2..].iter().product();
+            let mut y: Vec<_> = (0..map.n * map.o * area)
+                .map(|i| b[i / area % map.o] << 30)
+                .collect();
+            map.each(|i, k, j| y[j] = y[j].saturating_add(self.product(x[i], w[k])));
+            y
+        });
         self.cache = Some(
-            Block::exact(input)
+            shared
                 .map(Cache::Shared)
                 .unwrap_or_else(|| Cache::Mixed(input.clone())),
         );
@@ -196,19 +272,34 @@ impl Module for Affine {
     }
     fn backward_batch(&mut self, g: &Tensor) -> Tensor {
         check(g);
-        let (shape, x) = match self.cache.as_ref().expect("forward before backward") {
-            Cache::Shared(b) => (&b.shape, b.lift()),
-            Cache::Mixed(t) => (&t.shape, lift(t)),
+        let cache = self.cache.as_ref().expect("forward before backward");
+        let shape = match cache {
+            Cache::Shared(b) => &b.shape,
+            Cache::Mixed(t) => &t.shape,
         };
         let map = Map::new(shape, &self.w.value.shape);
         assert_eq!(map.shape, g.shape);
-        let w = self.w.value.lift();
         let dy = lift(g);
-        let mut dx = vec![0i128; x.len()];
-        let mut dw = vec![0i128; w.len()];
-        map.each(|i, k, j| {
-            dx[i] = dx[i].saturating_add(self.product(dy[j], w[k]));
-            dw[k] = dw[k].saturating_add(self.product(dy[j], x[i]));
+        let fast = match cache {
+            Cache::Shared(x) if self.early.is_none() && self.w.value.shape.len() == 4 => {
+                Block::exact(g)
+                    .and_then(|grad| conv_kernel::backward(&map, x, &self.w.value, &grad))
+            }
+            _ => None,
+        };
+        let (dx, dw) = fast.unwrap_or_else(|| {
+            let x = match cache {
+                Cache::Shared(b) => b.lift(),
+                Cache::Mixed(t) => lift(t),
+            };
+            let w = self.w.value.lift();
+            let mut dx = vec![0i128; x.len()];
+            let mut dw = vec![0i128; w.len()];
+            map.each(|i, k, j| {
+                dx[i] = dx[i].saturating_add(self.product(dy[j], w[k]));
+                dw[k] = dw[k].saturating_add(self.product(dy[j], x[i]));
+            });
+            (dx, dw)
         });
         for (a, b) in self.w.grad.iter_mut().zip(dw) {
             *a = a.saturating_add(b)
